@@ -9287,13 +9287,26 @@ const recRegisteredStatus =
             ? '<span class="muted xs">Recibo anulado</span>'
             : `
               <div class="row-actions" style="justify-content:flex-end">
-                <button
-                  class="btn"
-                  type="button"
-                  data-print-recibo="${escapeHtml(r.id)}"
-                >
-                  Imprimir / PDF
-                </button>
+                <div style="display:flex; flex-direction:column; gap:6px">
+  <button
+    class="btn"
+    type="button"
+    data-print-recibo="${escapeHtml(r.id)}"
+  >
+    Imprimir / PDF
+  </button>
+
+  ${Org.isAdmin() ? `
+    <button
+      class="btn btn-ghost"
+      type="button"
+      data-price-print-recibo="${escapeHtml(r.id)}"
+      style="color:var(--text)"
+    >
+      Otros precios
+    </button>
+  ` : ''}
+</div>
 
                 <button
                   class="btn btn-ghost"
@@ -9329,6 +9342,167 @@ const recRegisteredStatus =
 
           recibosTbody.appendChild(tr);
         });
+      }
+      
+      function openReceiptPricePrintDialog(detail){
+        if(!Org.isAdmin()){
+          throw new Error('Solo los administradores pueden modificar los precios de impresión.');
+        }
+
+        if(!registeredIsCurrent()) return;
+
+        if(!detail?.recibo || !Array.isArray(detail.items) || !detail.items.length){
+          throw new Error('No se pudieron cargar los ítems del recibo.');
+        }
+
+        if(String(detail.recibo.estado || 'emitido') !== 'emitido'){
+          throw new Error('Este recibo está anulado. Actualice la lista.');
+        }
+
+        const dialog = document.createElement('dialog');
+        dialog.setAttribute('aria-label', 'Precios para imprimir el recibo');
+        dialog.style.cssText =
+          'width:min(760px,94vw); max-height:90dvh; overflow:auto;' +
+          'padding:20px; border:1px solid var(--border); border-radius:12px;' +
+          'background:var(--card); color:var(--text);';
+
+        dialog.innerHTML = `
+          <form data-price-form>
+            <h3 style="margin:0 0 8px">
+              Recibo N.º ${escapeHtml(formatNumeroRecibo(detail.recibo.numero_recibo))}
+            </h3>
+            <p class="muted xs" style="margin:0 0 16px">
+              Ingrese los precios finales acordados con el cliente.
+              Se usarán solo en este PDF; los valores guardados en el sistema se mantienen.
+            </p>
+            <div data-price-items></div>
+            <p style="text-align:right; font-weight:700">
+              Total: <span data-price-total></span>
+            </p>
+            <p data-price-error role="alert" style="color:var(--danger)"></p>
+            <div style="display:flex; flex-wrap:wrap; gap:8px; justify-content:flex-end">
+              <button class="btn btn-ghost" type="button" data-price-cancel
+                style="color:var(--text)">Cancelar</button>
+              <button class="btn btn-primary" type="submit" data-price-print>
+                Imprimir / PDF
+              </button>
+            </div>
+          </form>
+        `;
+
+        const form = dialog.querySelector('[data-price-form]');
+        const container = dialog.querySelector('[data-price-items]');
+        const totalLabel = dialog.querySelector('[data-price-total]');
+        const errorLabel = dialog.querySelector('[data-price-error]');
+        const printButton = dialog.querySelector('[data-price-print]');
+        const fields = [];
+
+        detail.items.forEach(item => {
+          const row = document.createElement('div');
+          row.style.cssText = 'border-bottom:1px solid var(--border); padding:12px 0';
+          row.innerHTML = `
+            <div style="overflow-wrap:anywhere; margin-bottom:8px">
+              <strong>${escapeHtml(item.codigo || '')}</strong>
+              ${escapeHtml(item.nombre || '')}
+            </div>
+            <div style="display:flex; flex-wrap:wrap; align-items:center; gap:16px">
+              <span>Cantidad: ${escapeHtml(String(item.cantidad))}</span>
+              <label class="field" style="flex:1 1 180px; min-width:0">
+                <span>Precio unitario (Bs)</span>
+                <input class="input" type="number" inputmode="decimal"
+                  min="0" max="999999999999.99" step="0.01" required
+                  value="${escapeHtml(Number(item.precio_unit || 0).toFixed(2))}">
+              </label>
+              <span>Subtotal: <strong data-price-subtotal></strong></span>
+            </div>
+          `;
+          container.appendChild(row);
+          fields.push({
+            item,
+            input: row.querySelector('input'),
+            subtotal: row.querySelector('[data-price-subtotal]')
+          });
+        });
+
+        function calculatePrintValues(){
+          let totalCents = 0;
+          const items = fields.map(({item, input, subtotal}) => {
+            const price = Number(input.value);
+            const quantity = Number(item.cantidad);
+
+            if(!input.value.trim() || !input.validity.valid ||
+              !Number.isFinite(price) || price < 0 ||
+              !Number.isFinite(quantity) || quantity <= 0){
+              throw new Error('Revise los precios. Use importes válidos con hasta dos decimales.');
+            }
+
+            const priceCents = Math.round((price + Number.EPSILON) * 100);
+            const subtotalCents = Math.round(quantity * priceCents);
+            totalCents += subtotalCents;
+
+            if(!Number.isSafeInteger(subtotalCents) ||
+              !Number.isSafeInteger(totalCents) || totalCents > 99999999999999){
+              throw new Error('El importe supera el máximo permitido para el documento.');
+            }
+
+            subtotal.textContent = fmtMoney(subtotalCents / 100);
+            return {...item, precio_unit:priceCents / 100, subtotal:subtotalCents / 100};
+          });
+
+          return {
+            recibo: {...detail.recibo, total:totalCents / 100},
+            items
+          };
+        }
+
+        function updatePrintPreview(){
+          try{
+            const values = calculatePrintValues();
+            totalLabel.textContent = fmtMoney(values.recibo.total);
+            errorLabel.textContent = '';
+            printButton.disabled = false;
+          }catch(error){
+            totalLabel.textContent = '—';
+            errorLabel.textContent = error.message;
+            printButton.disabled = true;
+          }
+        }
+
+        form.addEventListener('input', updatePrintPreview);
+        dialog.querySelector('[data-price-cancel]').onclick = () => dialog.close();
+        dialog.addEventListener('close', () => dialog.remove(), {once:true});
+
+        form.addEventListener('submit', event => {
+          event.preventDefault();
+          if(!registeredIsCurrent() || !Org.isAdmin()){
+            dialog.close();
+            return;
+          }
+
+          let printWindow;
+          try{
+            if(!form.reportValidity()) return;
+            const values = calculatePrintValues();
+            const html = buildReceiptHtml(values.recibo, values.items, true);
+            printWindow = window.open('', '_blank');
+
+            if(!printWindow){
+              throw new Error('Permita ventanas emergentes para imprimir el recibo.');
+            }
+
+            printWindow.document.open();
+            printWindow.document.write(html);
+            printWindow.document.close();
+            dialog.close();
+          }catch(error){
+            if(printWindow && !printWindow.closed) printWindow.close();
+            errorLabel.textContent = error.message || 'No se pudo preparar la impresión.';
+          }
+        });
+
+        document.body.appendChild(dialog);
+        dialog.showModal();
+        updatePrintPreview();
       }
 
       function buildReceiptHtml(recibo, items, autoPrint=false){
@@ -9781,6 +9955,7 @@ const recRegisteredStatus =
         const annulBtn = e.target.closest('button[data-anular-recibo]');
         const printBtn = e.target.closest('button[data-print-recibo]');
         const wordBtn = e.target.closest('button[data-word-recibo]');
+        const pricePrintBtn = e.target.closest('button[data-price-print-recibo]');
 
         if(annulBtn){
           const reciboId = annulBtn.getAttribute('data-anular-recibo');
@@ -9822,8 +9997,40 @@ const recRegisteredStatus =
           return;
         }
 
-        if(printBtn){
-          const reciboId = printBtn.getAttribute('data-print-recibo');
+        if(pricePrintBtn){
+  if(!Org.isAdmin()){
+    alert('Solo los administradores pueden modificar los precios de impresión.');
+    return;
+  }
+
+  const reciboId = pricePrintBtn.getAttribute('data-price-print-recibo');
+  const originalText = pricePrintBtn.textContent;
+
+  try{
+    pricePrintBtn.disabled = true;
+    pricePrintBtn.textContent = 'Cargando...';
+
+    const detail = await DB.getReciboDetalle(reciboId);
+
+    if(!registeredIsCurrent()) return;
+
+    openReceiptPricePrintDialog(detail);
+  }catch(error){
+    if(registeredIsCurrent()){
+      alert(error.message || 'No se pudo abrir el recibo.');
+    }
+  }finally{
+    if(pricePrintBtn.isConnected){
+      pricePrintBtn.disabled = false;
+      pricePrintBtn.textContent = originalText;
+    }
+  }
+
+  return;
+}
+
+if(printBtn){
+  const reciboId = printBtn.getAttribute('data-print-recibo');
 
           const printWindow = window.open('', '_blank');
 
