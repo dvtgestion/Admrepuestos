@@ -504,6 +504,7 @@
         <button class="nav-btn" data-route="inventario">Inventario</button>
 <button class="nav-btn" data-route="conferencias">Conferencias</button>
         <button class="nav-btn" data-route="movimientos">Movimientos</button>
+<button class="nav-btn hidden" data-route="movimientos-deshechos">Movimientos deshechos</button>
         <button class="nav-btn" data-route="recibos">Recibos</button>
         <button class="nav-btn" data-route="proformas">Proformas</button>
         <button class="nav-btn" data-route="clientes-espera">Clientes en espera</button>
@@ -3948,10 +3949,11 @@ globalImagePicker.addEventListener('change', async ()=>{
 
     function setNavActive(path){
   const adminOnlyRoutes = [
-    'reportes',
-    'finanzas',
-    'ajustes'
-  ];
+  'reportes',
+  'finanzas',
+  'ajustes',
+  'movimientos-deshechos'
+];
 
   document.querySelectorAll('.nav-btn').forEach(btn=>{
     const route = btn.dataset.route;
@@ -4014,7 +4016,8 @@ globalImagePicker.addEventListener('change', async ()=>{
 const adminOnlyRoutes = [
   'reportes',
   'finanzas',
-  'ajustes'
+  'ajustes',
+  'movimientos-deshechos'
 ];
 
 if(
@@ -4043,6 +4046,7 @@ if(
         case 'inventario': await renderInventario(); break;
 case 'conferencias': await renderConferencias(); break;
         case 'movimientos': await renderMovimientos(); break;
+case 'movimientos-deshechos': await renderMovimientosDeshechos(); break;
         case 'recibos': await renderRecibos(); break;
 case 'proformas': await renderProformas(); break;
 case 'clientes-espera': await renderClientesEspera(); break;
@@ -7236,10 +7240,38 @@ async function setupMovementUndoAudit(){
   };
 }
 
+async function renderMovimientosDeshechos(){
+  if(!Org.isAdmin()){
+    location.hash = '#/inventario';
+    return;
+  }
+
+  const template = document.getElementById('tpl-movimientos');
+
+  const card = template.content
+    .querySelector('#undoAuditCard')
+    .cloneNode(true);
+
+  const section = document.createElement('section');
+  section.className = 'stack';
+
+  const oldTitle = card.querySelector('h3');
+  const title = document.createElement('h2');
+  title.textContent = 'Movimientos deshechos';
+  title.style.margin = '0';
+  oldTitle.replaceWith(title);
+
+  section.appendChild(card);
+  view.replaceChildren(section);
+
+  await setupMovementUndoAudit();
+}
+
        // ---- Movimientos ----
     async function renderMovimientos(){
       const tpl = document.getElementById('tpl-movimientos').content.cloneNode(true);
-      view.innerHTML = ''; view.appendChild(tpl);
+tpl.querySelector('#undoAuditCard')?.remove();
+view.innerHTML = ''; view.appendChild(tpl);
 
       const undoAuditController = await setupMovementUndoAudit();
 
