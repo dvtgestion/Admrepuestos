@@ -1405,20 +1405,112 @@
   </template>
 
   <template id="tpl-sugerencias">
-    <section class="stack">
+    <section class="stack" id="purchaseSuggestionsPage" style="min-width:0;">
+      <style>
+        #purchaseSuggestionsPage .table th{
+          white-space:normal;
+          vertical-align:bottom;
+          line-height:1.25;
+        }
+        #purchaseSuggestionsPage .table td{vertical-align:top;}
+        #purchaseSuggestionsPage .sug-piece{
+          min-width:150px;
+          max-width:260px;
+          overflow-wrap:anywhere;
+        }
+      </style>
       <header class="toolbar">
-        <div class="left"><h2>Sugerencias de compra</h2><p class="muted">Basado en CD, lead time y stock mínimo.</p></div>
-        <div class="right"><select id="sugAlmacenFilter" class="input" title="Filtrar por almacén"></select></div>
+        <div class="left">
+          <h2>Sugerencias de compra</h2>
+          <p class="muted">
+            Revise qué piezas necesitan reposición y cuánto conviene comprar.
+          </p>
+        </div>
       </header>
-      <div class="card">
+
+      <form id="sugControls" class="card stack">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:12px;">
+          <label class="field">
+            <span>Período para analizar</span>
+            <select id="sugPeriod" class="input">
+              <option value="30">Últimos 30 días</option>
+              <option value="60">Últimos 60 días</option>
+              <option value="90" selected>Últimos 90 días</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Almacén</span>
+            <select id="sugAlmacenFilter" class="input">
+              <option value="">Todos los almacenes</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Abastecimiento adicional (días)</span>
+            <input id="sugCoverageDays" class="input" type="number"
+              min="1" max="365" step="1" value="30" required>
+          </label>
+
+          <label class="field">
+            <span>Reserva de seguridad (días)</span>
+            <input id="sugSafetyDays" class="input" type="number"
+              min="0" max="90" step="1" value="2" required>
+          </label>
+
+          <label class="field">
+            <span>Mostrar</span>
+            <select id="sugStatusFilter" class="input">
+              <option value="review">Piezas para revisar</option>
+              <option value="buy">Con compra sugerida</option>
+              <option value="no-sales">Sin salidas recientes</option>
+              <option value="no-lead">Plazo sin configurar</option>
+              <option value="all">Todas las piezas</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="toolbar" style="margin:0;align-items:flex-end;">
+          <p class="muted" style="margin:0;flex:1;min-width:180px;">
+            El período calcula el promedio de salidas. El abastecimiento indica
+            cuántos días adicionales debe cubrir la compra, además del plazo
+            de reposición y la reserva de seguridad.
+          </p>
+          <button id="sugRefresh" class="btn" type="submit">
+            Actualizar datos
+          </button>
+        </div>
+      </form>
+
+      <div class="card stack">
+        <p id="sugStatus" class="muted" role="status"
+          aria-live="polite" style="margin:0;">
+          Preparando consulta…
+        </p>
+        <p id="sugCalculationHelp" class="muted" style="margin:0;">
+          Nivel para reponer: demanda durante la entrega más reserva.
+          Compra sugerida: cantidad para completar el nivel de reposición
+          más los días de abastecimiento, cuando corresponde comprar.
+        </p>
         <div class="table-wrap">
           <table class="table compact" id="sugTable">
-            <thead><tr>
-              <th>Código</th><th>Nombre</th><th>Proveedor</th><th>Almacén</th>
-              <th class="num">Stock</th><th class="num">Mín</th><th class="num">CD</th><th class="num">LT</th>
-              <th class="num">Punto pedido</th><th class="num">Sugerido</th>
-            </tr></thead>
-            <tbody id="sugTbody"></tbody>
+            <thead>
+              <tr>
+                <th scope="col">Pieza / proveedor</th>
+                <th scope="col" class="num">Existencias</th>
+                <th scope="col" class="num">Salidas del período</th>
+                <th scope="col" class="num">Promedio diario</th>
+                <th scope="col" class="num">Plazo de reposición (días)</th>
+                <th scope="col" class="num">Nivel para reponer</th>
+                <th scope="col" class="num">Compra sugerida</th>
+                <th scope="col">Estado</th>
+              </tr>
+            </thead>
+            <tbody id="sugTbody">
+              <tr>
+                <td colspan="8" class="muted">Cargando datos…</td>
+              </tr>
+            </tbody>
           </table>
         </div>
       </div>
@@ -1940,6 +2032,95 @@ nombresAlternativos: r.nombres_alternativos || '',
           imageUrl: r.image_url || null, imagePath: r.image_path || null
         }));
       }
+
+
+async function getPurchaseSuggestionsData(days = 90){
+  const periodDays = Number(days);
+
+  if(![30, 60, 90].includes(periodDays)){
+    throw new Error('Seleccione un período de 30, 60 o 90 días.');
+  }
+
+  const companyId = String(orgId());
+  const userId = Auth.currentUser()?.id;
+
+  if(!userId){
+    throw new Error('Inicie sesión para consultar las sugerencias.');
+  }
+
+  const parts = [];
+  const seenIds = new Set();
+  let afterId = null;
+  let from = null;
+  let until = null;
+
+  function checkContext(){
+    if(
+      String(Org.get()?.id || '') !== companyId ||
+      Auth.currentUser()?.id !== userId
+    ){
+      throw new Error(
+        'La empresa o la cuenta cambiaron. Vuelva a consultar.'
+      );
+    }
+  }
+
+  while(true){
+    checkContext();
+
+    const { data, error } = await sb.rpc('consultar_sugerencias_compra', {
+      p_org_id: companyId,
+      p_dias: periodDays,
+      p_hasta: until,
+      p_despues_id: afterId,
+      p_limite: 500
+    });
+
+    checkContext();
+    if(error) throw error;
+
+    if(
+      !data || data.ok !== true ||
+      !Array.isArray(data.filas) ||
+      typeof data.hay_mas !== 'boolean' ||
+      Number(data.dias) !== periodDays ||
+      !Number.isFinite(Date.parse(data.desde)) ||
+      !Number.isFinite(Date.parse(data.hasta))
+    ){
+      throw new Error('No se pudieron confirmar los datos de la consulta.');
+    }
+
+    if(until !== null && (data.hasta !== until || data.desde !== from)){
+      throw new Error('El período cambió durante la consulta. Vuelva a intentar.');
+    }
+
+    from = data.desde;
+    until = data.hasta;
+
+    for(const part of data.filas){
+      const id = String(part?.id || '');
+
+      if(
+        !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id) ||
+        seenIds.has(id) || (afterId !== null && id <= afterId)
+      ){
+        throw new Error('La paginación no es válida. Vuelva a consultar.');
+      }
+
+      seenIds.add(id);
+      parts.push(part);
+      afterId = id;
+    }
+
+    if(!data.hay_mas) break;
+
+    if(data.filas.length === 0 || data.siguiente_id !== afterId){
+      throw new Error('No se pudo completar la consulta. Vuelva a intentar.');
+    }
+  }
+
+  return { companyId, userId, days: periodDays, from, until, parts };
+}
 
       async function getPartById(id){
         if(!id) return null;
@@ -3842,7 +4023,7 @@ async function setEstadoClienteEspera({
 
 
       return {
-  listParts, getPartById, upsertPart, deletePart, updatePartDescription,
+  listParts, getPurchaseSuggestionsData, getPartById, upsertPart, deletePart, updatePartDescription,
 startInventoryCount, saveInventoryCount, resolveInventoryCount,
   listInventoryCountLots, listInventoryCounts, getPendingInventoryCountsByPart,
   listClientesEspera, listAutoresClientesEspera, getClienteEspera, saveClienteEspera, setEstadoClienteEspera,
@@ -11742,53 +11923,283 @@ await cargarProformasActivas();
 
     // ---- Sugerencias ----
     async function renderSugerencias(){
-      const tpl = document.getElementById('tpl-sugerencias').content.cloneNode(true);
-      view.innerHTML = ''; view.appendChild(tpl);
+  const tpl = document.getElementById('tpl-sugerencias').content.cloneNode(true);
+  view.innerHTML = '';
+  view.appendChild(tpl);
 
-      const tbody = document.getElementById('sugTbody');
-      const almFilter = document.getElementById('sugAlmacenFilter');
-      let parts = await DB.listParts();
+  const page = view.querySelector('#purchaseSuggestionsPage');
+  const layoutStyle = document.createElement('style');
+  layoutStyle.textContent = '#view { min-width:0; }';
+  page.prepend(layoutStyle);
+  const el = id => page.querySelector('#' + id);
+  const form = el('sugControls');
+  const tbody = el('sugTbody');
+  const period = el('sugPeriod');
+  const warehouse = el('sugAlmacenFilter');
+  const coverage = el('sugCoverageDays');
+  const safety = el('sugSafetyDays');
+  const statusFilter = el('sugStatusFilter');
+  const refresh = el('sugRefresh');
+  const status = el('sugStatus');
+  const help = el('sugCalculationHelp');
+  const companyId = String(Org.get()?.id || '');
+  const userId = Auth.currentUser()?.id;
+  const number = new Intl.NumberFormat('es-BO', { maximumFractionDigits: 2 });
+  const date = new Intl.DateTimeFormat('es-BO', {
+    dateStyle: 'short', timeStyle: 'short'
+  });
 
-      function buildAlmacenOptions(){
-        const set = new Set(['(Todos)']); parts.forEach(p=>{ if(p.almacen && p.almacen.trim()) set.add(p.almacen.trim()); });
-        almFilter.innerHTML = Array.from(set).sort().map(a=>`<option value="${escapeHtml(a)}">${escapeHtml(a)}</option>`).join('');
-      }
-      buildAlmacenOptions();
+  let snapshot = null;
+  let loading = false;
 
-      function calcularSugerencias(){
-        const alm = almFilter.value || '(Todos)';
-        const base = parts.filter(p => alm === '(Todos)' || String(p.almacen||'').toLowerCase()===alm.toLowerCase());
-        return base.map(p=>{
-          const cd = Number(p.consumoDiario||0);
-          const lt = Number(p.leadTimeDias||0);
-          const stk = Number(p.stock||0);
-          const rop = Math.ceil(cd * (lt + SAFETY_DAYS));
-          const sug = Math.max(0, rop - stk);
-          return {...p, rop, sugerido:sug};
-        }).filter(x=>x.sugerido>0);
-      }
+  function isCurrent(){
+    return page.isConnected && view.contains(page) &&
+      String(Org.get()?.id || '') === companyId &&
+      Auth.currentUser()?.id === userId;
+  }
 
-      function paint(){
-        const list = calcularSugerencias();
-        tbody.innerHTML = '';
-        list.forEach(p=>{
-          const tr = document.createElement('tr');
-          tr.innerHTML = `
-            <td>${escapeHtml(p.codigo)}</td>
-            <td>${escapeHtml(p.nombre)}</td>
-            <td>${escapeHtml(p.proveedor||'')}</td>
-            <td>${escapeHtml(p.almacen||'')}</td>
-            <td class="num">${p.stock}</td>
-            <td class="num">${p.stockMin}</td>
-            <td class="num">${p.consumoDiario||0}</td>
-            <td class="num">${p.leadTimeDias||0}</td>
-            <td class="num">${p.rop}</td>
-            <td class="num">${p.sugerido}</td>`;
-          tbody.appendChild(tr);
-        });
-      }
-      almFilter.addEventListener('change', paint); paint();
+  function tableMessage(text){
+    tbody.innerHTML = '';
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 8;
+    cell.className = 'muted';
+    cell.textContent = text;
+    row.appendChild(cell);
+    tbody.appendChild(row);
+  }
+
+  function settings(){
+    const coverageDays = Number(coverage.value);
+    const safetyDays = Number(safety.value);
+
+    if(
+      coverage.value.trim() === '' || safety.value.trim() === '' ||
+      !Number.isInteger(coverageDays) || coverageDays < 1 || coverageDays > 365 ||
+      !Number.isInteger(safetyDays) || safetyDays < 0 || safetyDays > 90
+    ){
+      return null;
     }
+
+    return { coverageDays, safetyDays };
+  }
+
+  function buildWarehouses(){
+    const previous = warehouse.value;
+    const names = new Set();
+
+    for(const part of snapshot.parts){
+      for(const item of part.almacenes || []){
+        names.add(String(item.almacen || '').trim());
+      }
+    }
+
+    warehouse.replaceChildren(new Option('Todos los almacenes', ''));
+
+    for(const name of [...names].sort((a,b)=>a.localeCompare(b, 'es'))){
+      warehouse.add(new Option(name || 'Sin almacén', JSON.stringify(name)));
+    }
+
+    if([...warehouse.options].some(option=>option.value === previous)){
+      warehouse.value = previous;
+    }
+  }
+
+  function calculate(options){
+    const selected = warehouse.value === '' ? null : JSON.parse(warehouse.value);
+    const rows = [];
+
+    for(const part of snapshot.parts){
+      const locations = Array.isArray(part.almacenes) ? part.almacenes : [];
+      const location = selected === null ? null : locations.find(item=>
+        String(item.almacen || '').trim() === selected
+      );
+
+      if(selected !== null && !location) continue;
+
+      const stock = Number(selected === null ? part.existencias : location.existencias);
+      const units = Number(selected === null ? part.salidas_periodo : location.salidas_periodo);
+      const lead = Number(part.plazo_dias);
+      const horizon = lead + options.safetyDays + options.coverageDays;
+      const valid = Number.isFinite(stock) && stock >= 0 &&
+        stock <= Number.MAX_SAFE_INTEGER &&
+        Number.isSafeInteger(units) && units >= 0 &&
+        Number.isSafeInteger(lead) && lead >= 0 &&
+        Number.isSafeInteger(units * horizon);
+
+      const average = valid ? units / snapshot.days : null;
+      const reorder = valid && units > 0 && lead > 0
+        ? Math.ceil((units * (lead + options.safetyDays)) / snapshot.days)
+        : null;
+      const target = reorder === null ? null
+        : Math.ceil((units * horizon) / snapshot.days);
+      const suggested = target !== null && stock <= reorder
+        ? Math.max(0, Math.ceil(target - stock))
+        : 0;
+
+      let state, label, priority, color;
+
+      if(!valid){
+        state = 'invalid'; label = 'Revisar datos'; priority = 2; color = '#b91c1c';
+      }else if(lead === 0){
+        state = 'no-lead'; label = 'Plazo sin configurar'; priority = 3; color = '#92400e';
+      }else if(units === 0){
+        state = 'no-sales';
+        label = stock === 0 ? 'Agotado · sin salidas recientes' : 'Sin salidas recientes';
+        priority = stock === 0 ? 4 : 6; color = '#92400e';
+      }else if(suggested > 0){
+        state = 'buy'; label = stock === 0 ? 'Agotado · reponer' : 'Reponer';
+        priority = stock === 0 ? 0 : 1; color = '#b91c1c';
+      }else{
+        state = 'ok'; label = 'Existencias suficientes'; priority = 5; color = '#166534';
+      }
+
+      const usefulLocations = locations.filter(item=>
+        Number(item.existencias) > 0 || Number(item.salidas_periodo) > 0
+      );
+      const names = (usefulLocations.length ? usefulLocations : locations)
+        .map(item=>String(item.almacen || '').trim() || 'Sin almacén');
+      const warehouseLabel = selected === null
+        ? [...new Set(names)].join(', ') || 'Sin almacén'
+        : selected || 'Sin almacén';
+
+      rows.push({
+        part, stock, units, lead, valid, average, reorder, target,
+        suggested, state, label, priority, color, warehouseLabel,
+        review: !valid || stock <= 0 || suggested > 0 || (lead === 0 && units > 0)
+      });
+    }
+
+    return rows;
+  }
+
+  function paint(){
+    if(!isCurrent() || loading || !snapshot) return;
+    const options = settings();
+
+    if(!options){
+      status.textContent = 'Ingrese días enteros: abastecimiento de 1 a 365 y reserva de 0 a 90.';
+      tableMessage('Complete los días de abastecimiento y de reserva para calcular.');
+      return;
+    }
+
+    const base = calculate(options);
+    const list = base.filter(row=>{
+      if(statusFilter.value === 'buy') return row.suggested > 0;
+      if(statusFilter.value === 'no-sales') return row.valid && row.units === 0;
+      if(statusFilter.value === 'no-lead') return row.valid && row.lead === 0;
+      if(statusFilter.value === 'all') return true;
+      return row.review;
+    }).sort((a,b)=>a.priority - b.priority || b.suggested - a.suggested ||
+      String(a.part.nombre || '').localeCompare(String(b.part.nombre || ''), 'es')
+    );
+
+    help.textContent =
+      'Nivel para reponer = promedio diario × (plazo + ' + options.safetyDays +
+      ' días de reserva), redondeado hacia arriba. Al llegar a ese nivel o por debajo, ' +
+      'la compra completa las existencias para el plazo, la reserva y ' +
+      options.coverageDays + ' días adicionales de abastecimiento. ' +
+      'Los casos sin salidas recientes o sin plazo requieren revisión manual.';
+
+    status.textContent = 'Mostrando ' + list.length + ' de ' + base.length +
+      ' piezas · Últimos ' + snapshot.days + ' días · Datos consultados: ' +
+      date.format(new Date(snapshot.until));
+
+    if(list.length === 0){
+      tableMessage('No hay piezas que coincidan con los filtros seleccionados.');
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+
+    for(const row of list){
+      const tr = document.createElement('tr');
+      tr.dataset.pieceId = String(row.part.id);
+      const quantity = row.target === null ? '—' : number.format(row.suggested);
+      const reorder = row.reorder === null ? '—' : number.format(row.reorder);
+      const title = row.target === null
+        ? 'Revise las salidas del período y el plazo de reposición.'
+        : 'Existencias objetivo: ' + number.format(row.target) +
+          '. La compra se sugiere cuando las existencias llegan al nivel para reponer.';
+
+      tr.innerHTML = `
+        <td class="sug-piece">
+          <strong>${escapeHtml(row.part.codigo || '')}</strong>
+          <div>${escapeHtml(row.part.nombre || '')}</div>
+          <div class="muted xs">Proveedor: ${escapeHtml(row.part.proveedor || 'Sin proveedor')}</div>
+          <div class="muted xs">Almacén: ${escapeHtml(row.warehouseLabel)}</div>
+        </td>
+        <td class="num">${Number.isFinite(row.stock) ? number.format(row.stock) : '—'}</td>
+        <td class="num">${Number.isFinite(row.units) ? number.format(row.units) : '—'}</td>
+        <td class="num">${row.average === null ? '—' : number.format(row.average)}</td>
+        <td class="num">${Number.isFinite(row.lead) ? number.format(row.lead) : '—'}</td>
+        <td class="num">${reorder}</td>
+        <td class="num" title="${escapeHtml(title)}"><strong>${quantity}</strong></td>
+        <td><span class="badge" style="color:${row.color};white-space:normal;">${escapeHtml(row.label)}</span></td>`;
+      fragment.appendChild(tr);
+    }
+
+    tbody.replaceChildren(fragment);
+  }
+
+  async function load(){
+    if(loading || !isCurrent()) return;
+    if(!form.reportValidity()) return;
+    const days = Number(period.value);
+
+    if(![30, 60, 90].includes(days)) return;
+
+    loading = true;
+    snapshot = null;
+    page.setAttribute('aria-busy', 'true');
+    for(const control of form.querySelectorAll('input, select, button')) control.disabled = true;
+    refresh.textContent = 'Consultando…';
+    status.textContent = 'Consultando las salidas del período y las existencias por almacén…';
+    tableMessage('Cargando datos…');
+
+    try{
+      const data = await DB.getPurchaseSuggestionsData(days);
+      if(!isCurrent()) return;
+
+      if(
+        data.companyId !== companyId || data.userId !== userId ||
+        data.days !== days || !Array.isArray(data.parts) ||
+        !Number.isFinite(Date.parse(data.until))
+      ){
+        throw new Error('No se pudieron confirmar los datos de las sugerencias.');
+      }
+
+      snapshot = data;
+      buildWarehouses();
+    }catch(error){
+      if(!isCurrent()) return;
+      snapshot = null;
+      status.textContent = error.message || 'No se pudieron consultar las sugerencias.';
+      tableMessage('Pulse Actualizar datos para volver a intentar.');
+    }finally{
+      loading = false;
+
+      if(isCurrent()){
+        page.setAttribute('aria-busy', 'false');
+        for(const control of form.querySelectorAll('input, select, button')) control.disabled = false;
+        refresh.textContent = 'Actualizar datos';
+        if(snapshot) paint();
+      }
+    }
+  }
+
+  form.addEventListener('submit', event=>{
+    event.preventDefault();
+    load();
+  });
+  period.addEventListener('change', load);
+  warehouse.addEventListener('change', paint);
+  statusFilter.addEventListener('change', paint);
+  coverage.addEventListener('input', paint);
+  safety.addEventListener('input', paint);
+
+  await load();
+}
 
 // ---- Clientes en espera ----
 async function renderClientesEspera(){
