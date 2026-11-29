@@ -1313,13 +1313,28 @@
             />
           </label>
 
-          <button
-            id="undoAuditApply"
-            class="btn"
-            type="button"
-          >
-            Consultar historial
-          </button>
+          <label
+  class="field"
+  style="flex:1 1 260px; min-width:0"
+>
+  <span>Buscar en el historial</span>
+  <input
+    id="undoAuditSearch"
+    class="input"
+    type="search"
+    maxlength="200"
+    autocomplete="off"
+    placeholder="Código, pieza, usuario o motivo..."
+  />
+</label>
+
+<button
+  id="undoAuditApply"
+  class="btn"
+  type="button"
+>
+  Consultar historial
+</button>
         </div>
 
         <p
@@ -2621,7 +2636,8 @@ async function listMovesByPeriod(from, toExclusive){
 async function listMovementUndoAudit({
   from = null,
   to = null,
-  page = 1
+  page = 1,
+  search = ''
 } = {}){
   if(!Org.isAdmin()){
     throw new Error(
@@ -2631,51 +2647,43 @@ async function listMovementUndoAudit({
 
   const pageNumber = Number(page);
   const pageSize = 50;
+  const text = String(search ?? '').trim();
 
   if(!Number.isSafeInteger(pageNumber) || pageNumber < 1){
     throw new Error('Página inválida.');
   }
 
-  const offset = (pageNumber - 1) * pageSize;
-
-  if(!Number.isSafeInteger(offset)){
-    throw new Error('Página inválida.');
+  if(text.length > 200){
+    throw new Error('La búsqueda no puede superar 200 caracteres.');
   }
 
-  let query = sb.from('movement_undo_audit')
-    .select(
-      'id, movimiento_id, movimiento_original, ' +
-      'deshecho_en, deshecho_por, deshecho_email, motivo, ' +
-      'cantidad_lote_antes, cantidad_lote_despues, ' +
-      'stock_pieza_antes, stock_pieza_despues',
-      { count: 'exact' }
-    )
-    .eq('org_id', orgId());
-
-  if(from){
-    query = query.gte(
-      'deshecho_en',
-      from instanceof Date ? from.toISOString() : from
-    );
-  }
-
-  if(to){
-    query = query.lte(
-      'deshecho_en',
-      to instanceof Date ? to.toISOString() : to
-    );
-  }
-
-  const { data, error, count } = await query
-    .order('deshecho_en', { ascending: false })
-    .order('id', { ascending: false })
-    .range(offset, offset + pageSize - 1);
+  const { data, error } = await sb.rpc(
+    'buscar_movimientos_deshechos',
+    {
+      p_org_id: orgId(),
+      p_busqueda: text,
+      p_desde: from instanceof Date ? from.toISOString() : from || null,
+      p_hasta: to instanceof Date ? to.toISOString() : to || null,
+      p_pagina: pageNumber
+    }
+  );
 
   if(error) throw error;
 
+  if(
+    !data ||
+    !Array.isArray(data.rows) ||
+    !Number.isSafeInteger(Number(data.total)) ||
+    Number(data.total) < 0 ||
+    Number(data.page) !== pageNumber ||
+    Number(data.pageSize) !== pageSize
+  ){
+    throw new Error('No se pudo confirmar la consulta del historial.');
+  }
+
   return {
-    rows: data || [],
-    total: Number(count || 0),
+    rows: data.rows,
+    total: Number(data.total),
     page: pageNumber,
     pageSize
   };
@@ -6987,6 +6995,7 @@ async function setupMovementUndoAudit(){
 
   const fromInput = card.querySelector('#undoAuditFrom');
   const toInput = card.querySelector('#undoAuditTo');
+  const searchInput = card.querySelector('#undoAuditSearch');
   const applyButton = card.querySelector('#undoAuditApply');
   const previousButton = card.querySelector('#undoAuditPrev');
   const nextButton = card.querySelector('#undoAuditNext');
@@ -6999,6 +7008,8 @@ async function setupMovementUndoAudit(){
   let pageSize = 50;
   let activeFrom = null;
   let activeTo = null;
+  let activeSearch = '';
+  let lastStatus = '';
   let requestNumber = 0;
 
   card.classList.remove('hidden');
@@ -7032,12 +7043,15 @@ async function setupMovementUndoAudit(){
     applyButton.disabled = busy;
     fromInput.disabled = busy;
     toInput.disabled = busy;
+    searchInput.disabled = busy;
+
+    const pendingSearch = searchInput.value.trim() !== activeSearch;
 
     previousButton.disabled =
-      busy || currentPage <= 1;
+      busy || pendingSearch || currentPage <= 1;
 
     nextButton.disabled =
-      busy || currentPage * pageSize >= total;
+      busy || pendingSearch || currentPage * pageSize >= total;
   }
 
   function paintRows(entries){
@@ -7117,12 +7131,14 @@ async function setupMovementUndoAudit(){
     }
 
     updateControls(true);
-    status.textContent = 'Consultando historial…';
+    lastStatus = 'Consultando historial…';
+    status.textContent = lastStatus;
 
     try{
       const result = await DB.listMovementUndoAudit({
         from: activeFrom,
         to: activeTo,
+        search: activeSearch,
         page
       });
 
@@ -7165,7 +7181,8 @@ async function setupMovementUndoAudit(){
         'Registros: ' + first + '–' + last + ' de ' + total +
         ' · Página ' + currentPage + ' de ' + totalPages;
 
-      status.textContent = '';
+      lastStatus = '';
+      status.textContent = lastStatus;
       return true;
     }catch(error){
       if(thisRequest !== requestNumber || !card.isConnected){
@@ -7178,8 +7195,8 @@ async function setupMovementUndoAudit(){
 
       showMessage('No se pudo cargar el historial.');
 
-      status.textContent =
-        error.message || 'Error al consultar el historial.';
+      lastStatus = error.message || 'Error al consultar el historial.';
+      status.textContent = lastStatus;
 
       return false;
     }finally{
@@ -7217,6 +7234,7 @@ async function setupMovementUndoAudit(){
 
     activeFrom = start ? start.toISOString() : null;
     activeTo = end ? end.toISOString() : null;
+    activeSearch = searchInput.value.trim();
 
     loadPage(1);
   });
@@ -7230,6 +7248,24 @@ async function setupMovementUndoAudit(){
   nextButton.addEventListener('click', ()=>{
     if(currentPage * pageSize < total){
       loadPage(currentPage + 1);
+    }
+  });
+
+  searchInput.addEventListener('input', ()=>{
+    if(applyButton.disabled) return;
+
+    updateControls(false);
+    status.textContent = searchInput.value.trim() !== activeSearch
+      ? 'Pulse Consultar historial para aplicar la búsqueda.'
+      : lastStatus;
+  });
+
+  searchInput.addEventListener('keydown', event=>{
+    if(event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+
+    if(!applyButton.disabled){
+      applyButton.click();
     }
   });
 
