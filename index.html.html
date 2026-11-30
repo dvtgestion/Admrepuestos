@@ -2122,6 +2122,215 @@ async function getPurchaseSuggestionsData(days = 90){
   return { companyId, userId, days: periodDays, from, until, parts };
 }
 
+
+function equivalenceContext(admin = false){
+  const companyId = String(orgId());
+  const userId = Auth.currentUser()?.id;
+
+  if(!userId){
+    throw new Error('Inicie sesión para consultar las equivalencias.');
+  }
+
+  if(admin && !Org.isAdmin()){
+    throw new Error('Solo los administradores pueden modificar equivalencias.');
+  }
+
+  return { companyId, userId, admin };
+}
+
+function checkEquivalenceContext(context){
+  if(
+    String(Org.get()?.id || '') !== context.companyId ||
+    Auth.currentUser()?.id !== context.userId ||
+    (context.admin && !Org.isAdmin())
+  ){
+    const error = new Error(
+      'La empresa, la cuenta o los permisos cambiaron. Actualice los datos antes de repetir la operación.'
+    );
+    error.code = 'EQUIVALENCE_CONTEXT_CHANGED';
+    throw error;
+  }
+}
+
+function normalizeEquivalenceIds(values){
+  if(!Array.isArray(values)){
+    throw new Error('La lista de piezas no es válida.');
+  }
+
+  const ids = values.map(value=>String(value ?? '').trim().toLowerCase());
+
+  if(ids.some(id=>!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id))){
+    throw new Error('Hay un identificador de pieza o grupo no válido.');
+  }
+
+  return [...new Set(ids)];
+}
+
+function equivalenceVersion(value){
+  const version = String(value ?? '');
+
+  if(
+    !/^[1-9]\d{0,18}$/.test(version) ||
+    (version.length === 19 && version > '9223372036854775807')
+  ){
+    throw new Error('Actualice los datos del grupo antes de modificarlo.');
+  }
+
+  return version;
+}
+
+async function requestEquivalence(context, name, parameters){
+  checkEquivalenceContext(context);
+
+  const { data, error } = await sb.rpc(name, {
+    ...parameters,
+    p_org_id: context.companyId
+  });
+
+  checkEquivalenceContext(context);
+  if(error) throw new Error(error.message || 'No se pudo completar la operación de equivalencias.');
+
+  if(!data || data.ok !== true){
+    throw new Error(
+      'No se pudo confirmar la operación. Actualice los datos antes de repetirla.'
+    );
+  }
+
+  return data;
+}
+
+async function getEquivalenceSummary(partIds){
+  const context = equivalenceContext();
+  const ids = normalizeEquivalenceIds(partIds);
+  const result = new Map();
+
+  for(let index = 0; index < ids.length; index += 200){
+    const batch = ids.slice(index, index + 200);
+    const requested = new Set(batch);
+    const data = await requestEquivalence(
+      context, 'resumir_equivalentes_inventario', { p_piezas: batch }
+    );
+
+    if(!Array.isArray(data.filas)){
+      throw new Error('No se pudo confirmar el resumen de equivalencias.');
+    }
+
+    for(const row of data.filas){
+      const id = normalizeEquivalenceIds([row.id])[0];
+      const total = Number(row.equivalentes);
+      const available = Number(row.disponibles);
+
+      if(
+        !requested.has(id) || result.has(id) ||
+        !Number.isSafeInteger(total) || !Number.isSafeInteger(available) ||
+        total < 0 || available < 0 || available > total
+      ){
+        throw new Error('El resumen de equivalencias no es válido.');
+      }
+
+      result.set(id, { total, available });
+    }
+  }
+
+  return result;
+}
+
+async function getEquivalenceDetail(partId, page = 1){
+  const context = equivalenceContext();
+  const id = normalizeEquivalenceIds([partId])[0];
+
+  if(!Number.isSafeInteger(page) || page < 1 || page > 2147483647){
+    throw new Error('La página solicitada no es válida.');
+  }
+
+  const data = await requestEquivalence(context, 'consultar_equivalentes_pieza', {
+    p_pieza_id: id,
+    p_pagina: page
+  });
+
+  const total = Number(data.total);
+  const available = Number(data.disponibles);
+
+  if(
+    data.pieza?.id !== id || data.pagina !== page || data.por_pagina !== 50 ||
+    !Array.isArray(data.filas) || !Array.isArray(data.grupos) ||
+    data.filas.length > 50 ||
+    !Number.isSafeInteger(total) || !Number.isSafeInteger(available) ||
+    total < data.filas.length || available < 0 || available > total
+  ){
+    throw new Error('No se pudo confirmar la lista de equivalentes.');
+  }
+
+  const returnedIds = normalizeEquivalenceIds(data.filas.map(row=>row.id));
+
+  if(returnedIds.length !== data.filas.length || returnedIds.includes(id)){
+    throw new Error('La lista de equivalentes contiene piezas repetidas.');
+  }
+
+  return { ...data, companyId: context.companyId, userId: context.userId };
+}
+
+async function saveEquivalenceGroup({
+  partIds, application = '', groupId = null, editVersion = null
+}){
+  const context = equivalenceContext(true);
+  const ids = normalizeEquivalenceIds(partIds).sort();
+  const id = groupId == null ? null : normalizeEquivalenceIds([groupId])[0];
+  const version = id === null ? null : equivalenceVersion(editVersion);
+  const label = String(application ?? '').trim();
+
+  if(ids.length < 2 || ids.length > 500){
+    throw new Error('Seleccione entre 2 y 500 piezas diferentes para el grupo.');
+  }
+
+  if(label.length > 300){
+    throw new Error('La aplicación admite hasta 300 caracteres.');
+  }
+
+  if(id === null && editVersion != null){
+    throw new Error('La creación de un grupo no requiere una versión anterior.');
+  }
+
+  const data = await requestEquivalence(context, 'guardar_grupo_equivalencias', {
+    p_piezas: ids,
+    p_aplicacion: label,
+    p_grupo_id: id,
+    p_version: version
+  });
+
+  const confirmedId = normalizeEquivalenceIds([data.grupo_id])[0];
+  const confirmedIds = normalizeEquivalenceIds(data.part_ids).sort();
+
+  if(
+    (id !== null && confirmedId !== id) ||
+    data.aplicacion !== label || typeof data.edit_version !== 'string' ||
+    JSON.stringify(confirmedIds) !== JSON.stringify(ids)
+  ){
+    throw new Error('No se pudo confirmar el grupo guardado. Actualice los datos antes de repetir.');
+  }
+
+  equivalenceVersion(data.edit_version);
+  return data;
+}
+
+async function deleteEquivalenceGroup(groupId, editVersion){
+  const context = equivalenceContext(true);
+  const id = normalizeEquivalenceIds([groupId])[0];
+  const version = equivalenceVersion(editVersion);
+  const data = await requestEquivalence(context, 'eliminar_grupo_equivalencias', {
+    p_grupo_id: id,
+    p_version: version
+  });
+
+  if(data.grupo_id !== id || data.eliminado !== true){
+    throw new Error('No se pudo confirmar la eliminación. Actualice los datos antes de repetir.');
+  }
+
+  return data;
+}
+
+
+
       async function getPartById(id){
         if(!id) return null;
         const { data, error } = await sb.from('parts')
@@ -4024,6 +4233,7 @@ async function setEstadoClienteEspera({
 
       return {
   listParts, getPurchaseSuggestionsData, getPartById, upsertPart, deletePart, updatePartDescription,
+getEquivalenceSummary, getEquivalenceDetail, saveEquivalenceGroup, deleteEquivalenceGroup,
 startInventoryCount, saveInventoryCount, resolveInventoryCount,
   listInventoryCountLots, listInventoryCounts, getPendingInventoryCountsByPart,
   listClientesEspera, listAutoresClientesEspera, getClienteEspera, saveClienteEspera, setEstadoClienteEspera,
@@ -6096,6 +6306,544 @@ const groups = [
     }
 
 
+function createInventoryEquivalenceController({
+  root, tbody, form, getParts, onChanged, onViewPiece
+}){
+  const companyId = String(Org.get()?.id || '');
+  const userId = Auth.currentUser()?.id;
+  const host = root.parentElement;
+  const format = new Intl.NumberFormat('es-BO', { maximumFractionDigits: 2 });
+  let disposed = false;
+  let activeFrame = null;
+  let sourceReference = null;
+  let summaries = new Map();
+  let summaryRequest = null;
+  let summaryRevision = 0;
+  let summaryError = false;
+
+  const node = (tag, className = '', text = '')=>{
+    const element = document.createElement(tag);
+    element.className = className;
+    element.textContent = text;
+    return element;
+  };
+  const button = (text, className = 'btn')=>{
+    const element = node('button', className, text);
+    element.type = 'button';
+    return element;
+  };
+  const normalize = value=>String(value || '').normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+  function isCurrent(){
+    return !disposed && Boolean(userId) && root.isConnected &&
+      root.parentElement === host &&
+      String(Org.get()?.id || '') === companyId &&
+      Auth.currentUser()?.id === userId;
+  }
+
+  const style = document.createElement('style');
+  style.textContent = `
+    .eq-badge{display:block;margin-top:5px;max-width:100%;padding:3px 7px;border:1px solid #bfdbfe;border-radius:6px;background:#eff6ff;color:#1d4ed8;font:inherit;font-size:12px;text-align:left;white-space:normal;cursor:pointer;}
+    .eq-notice{padding:10px 12px;border:1px solid #fcd34d;border-radius:8px;background:#fffbeb;color:#92400e;font-size:13px;}
+    .eq-notice .btn{margin-left:8px;color:#172033;background:white;}
+    .eq-admin-entry{grid-column:1/-1;padding-top:10px;border-top:1px solid var(--border,#ddd);}
+    .eq-dialog{width:min(820px,calc(100vw - 24px));max-width:none;max-height:calc(100dvh - 24px);padding:0;border:1px solid #d1d5db;border-radius:12px;color:#172033;background:white;font:inherit;}
+    .eq-dialog[open]{display:flex;flex-direction:column;}
+    .eq-dialog::backdrop{background:rgba(15,23,42,.45);}
+    .eq-dialog [hidden],.eq-admin-entry[hidden],.eq-notice[hidden]{display:none!important;}
+    .eq-header,.eq-footer{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between;padding:14px 16px;flex-shrink:0;}
+    .eq-header{border-bottom:1px solid #e5e7eb;}
+    .eq-header h3{margin:0;font-size:18px;overflow-wrap:anywhere;flex:1;min-width:120px;}
+    .eq-footer{border-top:1px solid #e5e7eb;}
+    .eq-body{padding:16px;overflow:auto;min-height:0;}
+    .eq-status{margin:0 16px 10px;font-size:13px;line-height:1.45;overflow-wrap:anywhere;}
+    .eq-dialog .btn{height:auto;min-height:40px;white-space:normal;color:#172033;background:white;}
+    .eq-dialog .btn.btn-primary,.eq-admin-entry .btn.btn-primary{color:white;background:#1f6feb;border-color:#1f6feb;}
+    .eq-dialog .btn.btn-danger{color:white;background:#dc2626;border-color:#dc2626;}
+    .eq-dialog .btn:disabled{opacity:.55;cursor:wait;}
+    .eq-row{display:grid;grid-template-columns:minmax(0,1fr) max-content;gap:12px;align-items:start;padding:12px 0;border-bottom:1px solid #e5e7eb;}
+    .eq-row>div{min-width:0;overflow-wrap:anywhere;}
+    .eq-row strong{display:block;overflow-wrap:anywhere;}
+    .eq-actions{display:flex;flex-direction:column;align-items:flex-end;gap:7px;max-width:125px;}
+    .eq-note{color:#64748b;font-size:13px;line-height:1.5;margin:5px 0;overflow-wrap:anywhere;}
+    .eq-stock{font-size:13px;font-weight:600;color:#166534;}
+    .eq-empty{color:#92400e;}
+    .eq-editor{display:grid;gap:14px;}
+    .eq-editor .field{min-width:0;}
+    .eq-editor input,.eq-editor select{width:100%;font-size:16px;}
+    .eq-piece-list{max-height:240px;overflow:auto;}
+    @media(max-width:600px){.eq-header,.eq-footer,.eq-body{padding:12px;}.eq-status{margin-left:12px;margin-right:12px;}.eq-actions{max-width:105px;}.eq-row{gap:8px;}}
+  `;
+  root.appendChild(style);
+
+  const notice = node('div', 'eq-notice');
+  notice.hidden = true;
+  notice.setAttribute('role', 'status');
+  const noticeText = node('span');
+  const retry = button('Reintentar');
+  notice.append(noticeText, retry);
+  const toolbar = root.querySelector('header');
+  if(toolbar) toolbar.after(notice); else root.prepend(notice);
+
+  const entry = node('div', 'eq-admin-entry');
+  const manageButton = button('Piezas equivalentes', 'btn btn-primary');
+  manageButton.dataset.eqManage = 'true';
+  entry.append(manageButton,
+    node('p', 'eq-note', 'Vincule marcas y códigos que pueden sustituirse entre sí.'));
+  entry.hidden = true;
+  form.appendChild(entry);
+
+  function setEditingPart(partId){
+    entry.hidden = !isCurrent() || !Org.isAdmin() || !partId;
+  }
+
+  async function notifyChanged(){
+    if(!isCurrent()) return;
+    try{ await onChanged(); }
+    catch(error){
+      if(isCurrent()){
+        noticeText.textContent = 'Los vínculos se actualizaron. Vuelva a abrir Inventario para actualizar la lista.';
+        notice.hidden = false;
+      }
+    }
+  }
+
+  async function refreshSummaries(parts = getParts(), force = false){
+    if(!isCurrent()) return false;
+    if(!force && parts === sourceReference){
+      return summaryRequest || !summaryError;
+    }
+
+    sourceReference = parts;
+    const revision = ++summaryRevision;
+    summaries = new Map();
+    summaryError = false;
+    notice.hidden = true;
+    retry.disabled = true;
+
+    const task = (async()=>{
+      try{
+        const result = await DB.getEquivalenceSummary(parts.map(part=>part.id));
+        if(!isCurrent() || revision !== summaryRevision) return false;
+        summaries = result;
+        return true;
+      }catch(error){
+        if(!isCurrent() || revision !== summaryRevision) return false;
+        summaryError = true;
+        noticeText.textContent = 'No se pudieron cargar los indicadores de equivalencias. Puede usar «Consultar equivalentes» en cada pieza o volver a intentar.';
+        notice.hidden = false;
+        return false;
+      }finally{
+        if(isCurrent() && revision === summaryRevision){
+          summaryRequest = null;
+          retry.disabled = false;
+        }
+      }
+    })();
+
+    summaryRequest = task;
+    return task;
+  }
+
+  function badgeHTML(part){
+    const summary = summaries.get(String(part.id));
+    if(!summaryError && (!summary || summary.total === 0)) return '';
+    const label = summaryError ? 'Consultar equivalentes'
+      : 'Equivalentes: ' + summary.total + ' · ' + summary.available + ' con stock';
+    return `<button type="button" class="eq-badge" data-equivalence-id="${escapeHtml(part.id)}">${escapeHtml(label)}</button>`;
+  }
+
+  function createFrame(title){
+    if(!isCurrent()) return null;
+    if(activeFrame && !activeFrame.close()) return null;
+    const dialog = node('dialog', 'eq-dialog');
+    const header = node('header', 'eq-header');
+    const heading = node('h3', '', title);
+    const closeButton = button('Cerrar');
+    const body = node('div', 'eq-body');
+    const status = node('p', 'eq-status');
+    const footer = node('footer', 'eq-footer');
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    header.append(heading, closeButton);
+    dialog.append(header, body, status, footer);
+    let busy = false;
+
+    const frame = {
+      dialog, heading, body, status, footer, canClose: ()=>true,
+      current: ()=>{
+        if(!isCurrent()){frame.close(true);return false;}
+        return dialog.open && activeFrame === frame;
+      },
+      setBusy(value){busy = value;closeButton.disabled = value;},
+      close(force = false){
+        if(!force && (busy || !frame.canClose())) return false;
+        if(dialog.open) dialog.close();
+        dialog.remove();
+        if(activeFrame === frame) activeFrame = null;
+        return true;
+      }
+    };
+
+    closeButton.addEventListener('click', ()=>frame.close());
+    dialog.addEventListener('cancel', event=>{
+      event.preventDefault();
+      frame.close();
+    });
+    dialog.addEventListener('close', ()=>{
+      dialog.remove();
+      if(activeFrame === frame) activeFrame = null;
+    }, {once:true});
+    document.body.appendChild(dialog);
+    activeFrame = frame;
+    dialog.showModal();
+    return frame;
+  }
+
+  function pieceRow(part, action){
+    const row = node('div', 'eq-row');
+    const text = node('div');
+    text.append(node('strong', '', String(part.codigo || '')),
+      node('div', '', String(part.nombre || 'Pieza no cargada')));
+    const actions = node('div', 'eq-actions');
+    if(action) actions.appendChild(action);
+    row.append(text, actions);
+    return {row, text, actions};
+  }
+
+  async function openViewer(partId){
+    const frame = createFrame('Piezas equivalentes');
+    if(!frame) return;
+    const previous = button('Anterior');
+    const next = button('Siguiente');
+    const refresh = button('Actualizar');
+    const pageLabel = node('span', 'eq-note');
+    frame.footer.append(previous, pageLabel, next, refresh);
+    if(Org.isAdmin()){
+      const manage = button('Administrar', 'btn btn-primary');
+      manage.addEventListener('click', ()=>openEditor(partId));
+      frame.footer.appendChild(manage);
+    }
+    let page = 1, sequence = 0;
+
+    async function load(requested = page){
+      if(!frame.current()) return;
+      const token = ++sequence;
+      previous.disabled = next.disabled = refresh.disabled = true;
+      frame.body.replaceChildren(node('p', 'eq-note', 'Consultando equivalentes…'));
+      frame.status.textContent = '';
+
+      try{
+        const data = await DB.getEquivalenceDetail(partId, requested);
+        if(!frame.current() || token !== sequence) return;
+        const pages = Math.max(1, Math.ceil(data.total / 50));
+        if(requested > pages) return await load(pages);
+        page = requested;
+        frame.heading.textContent = 'Equivalentes de ' + (data.pieza.codigo || data.pieza.nombre);
+        frame.body.replaceChildren();
+        frame.status.textContent = data.total + ' alternativas · ' + data.disponibles + ' con stock · Todos los almacenes';
+        pageLabel.textContent = 'Página ' + page + ' de ' + pages;
+
+        if(data.filas.length === 0){
+          frame.body.appendChild(node('p', 'eq-note', 'Esta pieza no tiene alternativas vinculadas.'));
+        }
+
+        for(const part of data.filas){
+          const viewButton = button('Ver pieza');
+          viewButton.dataset.eqView = String(part.id);
+          const item = pieceRow(part, viewButton);
+          const stock = Number(part.stock);
+          const stockText = Number.isFinite(stock)
+            ? stock > 0 ? format.format(stock) + ' disponibles' : 'Agotado'
+            : 'Stock sin confirmar';
+          item.actions.prepend(node('span', stock > 0 ? 'eq-stock' : 'eq-stock eq-empty', stockText));
+          const warehouses = (part.almacenes || []).map(location=>
+            (location.almacen || 'Sin almacén') + ': ' + format.format(Number(location.cantidad))
+          );
+          item.text.appendChild(node('p', 'eq-note', warehouses.join(' · ') ||
+            (stock > 0 ? 'Almacén sin detalle' : 'Sin existencias disponibles')));
+          const applications = [...new Set((part.grupos || []).map(group=>group.aplicacion).filter(Boolean))];
+          if(applications.length) item.text.appendChild(node('p', 'eq-note', 'Aplicación: ' + applications.join(' · ')));
+          viewButton.addEventListener('click', async()=>{
+            if(!frame.current()) return;
+            frame.close();
+            try{if(isCurrent()) await onViewPiece(part);}
+            catch(error){if(isCurrent()) alert(error.message || 'Vuelva a buscar la pieza en Inventario.');}
+          });
+          frame.body.appendChild(item.row);
+        }
+
+        previous.disabled = page <= 1;
+        next.disabled = page >= pages;
+      }catch(error){
+        if(!frame.current() || token !== sequence) return;
+        frame.body.replaceChildren(node('p', 'eq-note', 'Pulse Actualizar para volver a intentar.'));
+        frame.status.textContent = error.message || 'No se pudieron consultar los equivalentes.';
+        pageLabel.textContent = '';
+      }finally{
+        if(frame.current() && token === sequence) refresh.disabled = false;
+      }
+    }
+
+    previous.addEventListener('click', ()=>load(page - 1));
+    next.addEventListener('click', ()=>load(page + 1));
+    refresh.addEventListener('click', ()=>load());
+    await load();
+  }
+
+  async function openEditor(partId){
+    if(!isCurrent() || !Org.isAdmin()) return;
+    const frame = createFrame('Administrar equivalencias');
+    if(!frame) return;
+    const editor = node('div', 'eq-editor');
+    const groupLabel = node('label', 'field', 'Grupo de equivalencias');
+    const groupSelect = node('select', 'input');
+    groupSelect.dataset.eqGroup = 'true';
+    groupLabel.appendChild(groupSelect);
+    const applicationLabel = node('label', 'field', 'Aplicación / identificación del grupo');
+    const application = node('input', 'input');
+    application.maxLength = 300;
+    application.placeholder = 'Ej.: Filtro de aceite — motor 1.6';
+    application.dataset.eqApplication = 'true';
+    applicationLabel.appendChild(application);
+    const selectedLabel = node('strong');
+    const selectedList = node('div', 'eq-piece-list');
+    selectedList.dataset.eqSelected = 'true';
+    const searchLabel = node('label', 'field', 'Buscar piezas para agregar');
+    const search = node('input', 'input');
+    search.type = 'search';
+    search.placeholder = 'Código, nombre, nombre alternativo o aplicación';
+    search.dataset.eqSearch = 'true';
+    searchLabel.appendChild(search);
+    const found = node('p', 'eq-note');
+    const matches = node('div', 'eq-piece-list');
+    matches.dataset.eqMatches = 'true';
+    editor.append(node('p', 'eq-note', 'Agrupe únicamente piezas que pueden sustituirse entre sí. Cada pieza conserva sus existencias y lotes.'),
+      groupLabel, applicationLabel, selectedLabel, selectedList, searchLabel, found, matches);
+    frame.body.appendChild(editor);
+    const save = button('Guardar grupo', 'btn btn-primary');
+    const remove = button('Eliminar grupo', 'btn btn-danger');
+    const reload = button('Actualizar grupos');
+    save.dataset.eqSave = 'true';
+    remove.dataset.eqDelete = 'true';
+    reload.dataset.eqReload = 'true';
+    frame.footer.append(save, remove, reload);
+    let groups = [], selected = new Map(), currentGroup = null;
+    let dirty = false, loading = false, writing = false, ready = false;
+
+    frame.canClose = ()=>!dirty || confirm('Hay cambios de equivalencias sin guardar. ¿Cerrar sin guardarlos?');
+
+    function editable(){return frame.current() && Org.isAdmin() && !loading && !writing;}
+    function controls(){
+      const disabled = loading || writing || !ready;
+      for(const control of editor.querySelectorAll('input, select, button')) control.disabled = disabled;
+      if(!currentGroup){
+        const fixed = editor.querySelector('[data-eq-remove-piece="' + partId + '"]');
+        if(fixed) fixed.disabled = true;
+      }
+      save.disabled = remove.disabled = disabled;
+      reload.disabled = loading || writing;
+      remove.hidden = !currentGroup;
+      frame.setBusy(writing);
+    }
+    function catalog(){return new Map(getParts().map(part=>[String(part.id),part]));}
+
+    function paintSelected(){
+      selectedList.replaceChildren();
+      selectedLabel.textContent = selected.size + ' piezas en el grupo';
+      for(const [id,part] of selected){
+        const removePiece = button(id === String(partId) && !currentGroup ? 'Pieza actual' : 'Retirar');
+        removePiece.dataset.eqRemovePiece = id;
+        removePiece.disabled = id === String(partId) && !currentGroup;
+        const item = pieceRow(part || {codigo:id,nombre:'Pieza vinculada no cargada'}, removePiece);
+        removePiece.addEventListener('click', ()=>{
+          if(!editable() || (!currentGroup && id === String(partId))) return;
+          selected.delete(id);
+          dirty = true;
+          paintSelected();
+          paintMatches();
+        });
+        selectedList.appendChild(item.row);
+      }
+      if(currentGroup && !selected.has(String(partId))){
+        selectedList.appendChild(node('p', 'eq-note', 'La pieza actual dejará de pertenecer a este grupo al guardar.'));
+      }
+    }
+
+    function paintMatches(){
+      matches.replaceChildren();
+      const words = normalize(search.value).trim().split(/\s+/).filter(Boolean);
+      if(!words.length){found.textContent = 'Busque una pieza para agregarla al grupo.';return;}
+      const result = [...catalog().values()].filter(part=>!selected.has(String(part.id)) &&
+        words.every(word=>normalize([part.codigo,part.nombre,part.nombresAlternativos,part.categoria].join(' ')).includes(word))
+      ).sort((a,b)=>String(a.nombre || '').localeCompare(String(b.nombre || ''), 'es'));
+      found.textContent = result.length + ' piezas encontradas.' +
+        (result.length > 30 ? ' Se muestran las primeras 30; refine la búsqueda.' : '');
+      for(const part of result.slice(0,30)){
+        const add = button('Agregar');
+        add.dataset.eqAdd = String(part.id);
+        const item = pieceRow(part, add);
+        item.text.appendChild(node('p', 'eq-note', Number(part.stock) > 0
+          ? format.format(Number(part.stock)) + ' disponibles' : 'Agotado'));
+        add.addEventListener('click', ()=>{
+          if(!editable()) return;
+          if(selected.size >= 500){frame.status.textContent = 'El grupo admite hasta 500 piezas.';return;}
+          selected.set(String(part.id),part);
+          dirty = true;
+          paintSelected();
+          paintMatches();
+        });
+        matches.appendChild(item.row);
+      }
+    }
+
+    function chooseGroup(id){
+      currentGroup = groups.find(group=>group.id === id) || null;
+      const parts = catalog();
+      const ids = currentGroup ? currentGroup.part_ids : [String(partId)];
+      selected = new Map(ids.map(id=>[String(id),parts.get(String(id)) || null]));
+      application.value = currentGroup?.aplicacion || '';
+      groupSelect.value = currentGroup?.id || '';
+      search.value = '';
+      dirty = false;
+      paintSelected();
+      paintMatches();
+      controls();
+    }
+
+    async function loadGroups(preferredId = groupSelect.value){
+      if(!frame.current() || !Org.isAdmin()) return false;
+      loading = true;
+      ready = false;
+      controls();
+      frame.status.textContent = 'Consultando grupos…';
+      try{
+        const data = await DB.getEquivalenceDetail(partId);
+        if(!frame.current() || !Org.isAdmin()) return false;
+        groups = data.grupos;
+        groupSelect.replaceChildren(new Option('Nuevo grupo', ''));
+        for(const group of groups){
+          groupSelect.add(new Option((group.aplicacion || 'Grupo sin identificación') +
+            ' · ' + group.part_ids.length + ' piezas', group.id));
+        }
+        frame.heading.textContent = 'Equivalencias de ' + (data.pieza.codigo || data.pieza.nombre);
+        ready = true;
+        chooseGroup(preferredId === null ? groups[0]?.id || '' : preferredId);
+        frame.status.textContent = '';
+        return true;
+      }catch(error){
+        if(frame.current()) frame.status.textContent = error.message || 'No se pudieron consultar los grupos.';
+        return false;
+      }finally{
+        loading = false;
+        if(frame.current()) controls();
+      }
+    }
+
+    async function syncInventory(){
+      if(!isCurrent()) return;
+      await refreshSummaries(getParts(), true);
+      await notifyChanged();
+    }
+
+    async function mutate(deleting = false){
+      if(!editable() || !ready) return;
+      const previousGroupId = currentGroup?.id || '';
+      if(deleting){
+        if(!currentGroup || !confirm('¿Eliminar este grupo de equivalencias? Las piezas y sus existencias se conservan.')) return;
+      }else{
+        if(selected.size < 2){frame.status.textContent = 'Seleccione al menos dos piezas diferentes. Para quitar el último vínculo, elimine el grupo.';return;}
+        if(!application.reportValidity()) return;
+      }
+
+      writing = true;
+      controls();
+      frame.status.textContent = deleting ? 'Eliminando grupo…' : 'Guardando equivalencias…';
+      try{
+        const result = deleting
+          ? await DB.deleteEquivalenceGroup(currentGroup.id,currentGroup.edit_version)
+          : await DB.saveEquivalenceGroup({
+              partIds:[...selected.keys()], application:application.value,
+              groupId:currentGroup?.id || null, editVersion:currentGroup?.edit_version || null
+            });
+        if(!frame.current()) return;
+        dirty = false;
+        await syncInventory();
+        const loaded = await loadGroups(deleting ? '' : result.grupo_id);
+        if(frame.current()) frame.status.textContent = loaded
+          ? deleting ? 'Grupo eliminado. Las piezas se conservaron.' : 'Grupo guardado correctamente.'
+          : 'La operación se confirmó. Pulse Actualizar grupos para cargar la lista antes de seguir.';
+      }catch(error){
+        if(!frame.current()) return;
+        dirty = false;
+        await syncInventory();
+        const loaded = await loadGroups(previousGroupId);
+        if(frame.current()) frame.status.textContent = (error.message || 'No se pudo confirmar la operación.') +
+          (loaded ? ' La lista se actualizó; revise los grupos antes de volver a guardar.'
+            : ' Actualice los grupos antes de repetir la operación.');
+      }finally{
+        writing = false;
+        if(frame.current()) controls();
+      }
+    }
+
+    groupSelect.addEventListener('change', ()=>{
+      if(!editable()) return;
+      if(dirty && !confirm('Hay cambios sin guardar. ¿Cambiar de grupo?')){
+        groupSelect.value = currentGroup?.id || '';
+        return;
+      }
+      chooseGroup(groupSelect.value);
+      frame.status.textContent = '';
+    });
+    application.addEventListener('input', ()=>{if(editable()) dirty = true;});
+    search.addEventListener('input', ()=>{if(editable()) paintMatches();});
+    search.addEventListener('keydown', event=>{if(event.key === 'Enter') event.preventDefault();});
+    save.addEventListener('click', ()=>mutate(false));
+    remove.addEventListener('click', ()=>mutate(true));
+    reload.addEventListener('click', ()=>{
+      if(!editable() && ready) return;
+      if(dirty && !confirm('¿Descartar los cambios sin guardar y actualizar los grupos?')) return;
+      dirty = false;
+      loadGroups();
+    });
+    await loadGroups(null);
+  }
+
+  function onBadgeClick(event){
+    const target = event.target.closest('button[data-equivalence-id]');
+    if(!target || !tbody.contains(target)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if(isCurrent()) openViewer(target.getAttribute('data-equivalence-id'));
+  }
+  tbody.addEventListener('click', onBadgeClick, true);
+  manageButton.addEventListener('click', ()=>{
+    const id = form.querySelector('input[name="id"]')?.value;
+    if(isCurrent() && Org.isAdmin() && id) openEditor(id);
+  });
+  retry.addEventListener('click', async()=>{
+    if(!isCurrent() || summaryRequest) return;
+    await refreshSummaries(getParts(), true);
+    await notifyChanged();
+  });
+
+  function dispose(){
+    if(disposed) return;
+    disposed = true;
+    ++summaryRevision;
+    observer.disconnect();
+    tbody.removeEventListener('click', onBadgeClick, true);
+    activeFrame?.close(true);
+  }
+  const observer = new MutationObserver(()=>{if(!isCurrent()) dispose();});
+  observer.observe(host, {childList:true});
+
+  return {isCurrent,refreshSummaries,badgeHTML,setEditingPart,openViewer,openEditor,dispose};
+}
+
+
     // ---- Inventario (inclui visor/imagem, seletores, etc.) ----
     async function renderInventario(){
       const tpl = document.getElementById('tpl-inventario').content.cloneNode(true);
@@ -6150,6 +6898,61 @@ const groups = [
       }
 
       if(!isReviewContextCurrent()) return;
+
+
+const equivalences = createInventoryEquivalenceController({
+  root: view.firstElementChild,
+  tbody,
+  form,
+  getParts: () => parts,
+  onChanged: () => paint(),
+  onViewPiece: async selected => {
+    if(!equivalences.isCurrent()) return;
+
+    const target = await DB.getPartById(selected.id);
+    if(!equivalences.isCurrent()) return;
+
+    if(!target){
+      throw new Error('La pieza ya no está disponible. Actualice el inventario.');
+    }
+
+    const freshLots = await DB.listLots(target.id);
+    if(!equivalences.isCurrent()) return;
+
+    const id = String(target.id);
+    const knownLots = new Map(allLots.map(lot=>[String(lot.id),lot]));
+
+    parts = parts.some(part=>String(part.id) === id)
+      ? parts.map(part=>String(part.id) === id ? target : part)
+      : [...parts, target];
+
+    allLots = [
+      ...allLots.filter(lot=>String(lot.part_id) !== id),
+      ...freshLots.map(lot=>({
+        ...knownLots.get(String(lot.id)),
+        ...lot,
+        part_id: target.id
+      }))
+    ];
+
+    filterAlm.value = '(Todos)';
+    search.value = target.codigo || target.nombre || '';
+    formWrap.open = false;
+    await paint();
+    if(!equivalences.isCurrent()) return;
+
+    const row = [...tbody.querySelectorAll('button[data-act="img"]')]
+      .find(button=>String(button.dataset.id) === id)
+      ?.closest('tr');
+
+    row?.scrollIntoView({ block: 'center' });
+    row?.animate?.(
+      [{ backgroundColor: '#dbeafe' }, { backgroundColor: 'transparent' }],
+      { duration: 1400 }
+    );
+  }
+});
+
 
 function lotsByPartId(partId){
   return allLots.filter(l =>
@@ -6308,13 +7111,16 @@ function partHasAlmacen(p, almacen){
           ? '<span class="inventory-count-warning">Pendiente de revisión</span>'
           : '';
 
-        return `${img}${escapeHtml(p.nombre)} ${badge}${review}`;
+        return `${img}${escapeHtml(p.nombre)} ${badge}${review}${equivalences.badgeHTML(p)}`;
       }
 
       async function paint(){
-        tbody.innerHTML = '';
+  await equivalences.refreshSummaries(parts);
+  if(!equivalences.isCurrent()) return;
 
-        const filteredParts = parts.filter(matchesFilters);
+  tbody.innerHTML = '';
+
+  const filteredParts = parts.filter(matchesFilters);
         const resultsCount = document.getElementById('inventoryResultsCount');
 
         const hasFilters =
@@ -6381,15 +7187,17 @@ function partHasAlmacen(p, almacen){
       }
 
       buildFilters();
-      buildSuggestors();
-      await paint();
+buildSuggestors();
+await paint();
+if(!equivalences.isCurrent()) return;
 
-      search.addEventListener('input', paint);
+search.addEventListener('input', paint);
       filterAlm.addEventListener('change', paint);
 
       const resetFormToNew = ()=>{
   form.reset();
   form.querySelector('input[name="id"]').value = '';
+equivalences.setEditingPart(null);
 
   for(const nombre of ['stock', 'costo', 'precio']){
     const input = form.querySelector(`input[name="${nombre}"]`);
@@ -6939,6 +7747,7 @@ await paint();
           const p = parts.find(x => x.id === id) || await DB.getPartById(id); if(!p) return;
           formWrap.open = true; summary.textContent = `Editar: ${p.nombre}`;
           form.querySelector('input[name="id"]').value = p.id;
+equivalences.setEditingPart(p.id);
           form.querySelector('input[name="codigo"]').value = p.codigo;
           form.querySelector('input[name="nombre"]').value = p.nombre;
 
@@ -13799,13 +14608,21 @@ orgNewBtn.classList.add('hidden');
                 'Este backup es anterior al módulo de conferencias. ' +
                 'Al restaurarlo, la empresa quedará sin conferencias.\n\n';
 
+          const avisoEquivalencias =
+            revision.incluye_equivalencias === true
+              ? 'Grupos de equivalencias: ' + conteos.part_equivalence_groups + '\n' +
+                'Vínculos de equivalencias: ' + conteos.part_equivalence_members + '\n\n'
+              : 'Grupos de equivalencias: 0\nVínculos de equivalencias: 0\n' +
+                'Este backup es anterior al módulo de equivalencias. ' +
+                'Al restaurarlo, la empresa quedará sin estos vínculos.\n\n';
+
           const respuesta = prompt(
             'Restaurar empresa: ' + nombreEmpresa + '\n\n' +
             'Fecha del backup: ' + fecha.toLocaleString('es-BO') + '\n' +
             'Piezas: ' + conteos.parts + '\n' +
             'Lotes: ' + conteos.part_lots + '\n' +
             'Movimientos: ' + conteos.movements + '\n' +
-            avisoConferencias +
+            avisoConferencias + avisoEquivalencias +
             'Se reemplazarán los datos de esta empresa por los del archivo. ' +
             'Los cambios y registros posteriores al backup se eliminarán.\n\n' +
             'Se guardará una copia del estado actual en la auditoría de restauraciones.\n\n' +
@@ -13837,7 +14654,9 @@ orgNewBtn.classList.add('hidden');
             'Piezas: ' + resultado.conteos.parts + '\n' +
             'Lotes: ' + resultado.conteos.part_lots + '\n' +
             'Movimientos: ' + resultado.conteos.movements + '\n' +
-            'Conferencias: ' + (resultado.conteos.inventory_counts ?? 0) + '\n\n' +
+            'Conferencias: ' + (resultado.conteos.inventory_counts ?? 0) + '\n' +
+'Grupos de equivalencias: ' + (resultado.conteos.part_equivalence_groups ?? 0) + '\n' +
+'Vínculos de equivalencias: ' + (resultado.conteos.part_equivalence_members ?? 0) + '\n\n' +
             'La página se actualizará para cargar los datos recuperados.'
           );
 
