@@ -509,6 +509,7 @@
         <button class="nav-btn" data-route="proformas">Proformas</button>
         <button class="nav-btn" data-route="clientes-espera">Clientes en espera</button>
         <button class="nav-btn" data-route="sugerencias">Sugerencias</button>
+        <button class="nav-btn" data-route="pedidos-en-camino">Pedidos en camino</button>
         <button class="nav-btn" data-route="historial">Historial precios</button>
         <button class="nav-btn" data-route="ajustes">Ajustes</button>
       </nav>
@@ -1404,6 +1405,56 @@
     </section>
   </template>
 
+<template id="tpl-pedidos-en-camino">
+    <section class="stack" id="pedidosCaminoPage" style="min-width:0;">
+      <header class="toolbar">
+        <h2>Pedidos en camino</h2>
+        <button type="button" class="btn btn-primary hidden" id="pecNuevo">Nuevo pedido</button>
+      </header>
+
+      <form id="pecFiltros" class="card stack">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,175px),1fr));gap:12px;">
+          <label class="field">
+            <span>Buscar pieza</span>
+            <input class="input" type="search" name="busqueda" placeholder="Código o nombre">
+          </label>
+          <label class="field">
+            <span>Estado</span>
+            <select class="input" name="estado">
+              <option value="abiertos" selected>Abiertos</option>
+              <option value="todos">Todos</option>
+              <option value="pendiente">Pendiente</option>
+              <option value="parcial">Recibido parcialmente</option>
+              <option value="faltante">Faltante / no llegó</option>
+              <option value="recibido">Recibido</option>
+              <option value="cancelado">Cancelado</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Fecha del pedido desde</span>
+            <input class="input" type="date" name="desde">
+          </label>
+          <label class="field">
+            <span>Fecha del pedido hasta</span>
+            <input class="input" type="date" name="hasta">
+          </label>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="submit" class="btn btn-primary">Buscar</button>
+          <button type="reset" class="btn">Limpiar</button>
+        </div>
+      </form>
+
+      <div id="pecMensaje" class="muted" role="status"></div>
+      <div id="pecLista" class="stack"></div>
+      <nav id="pecPaginacion" aria-label="Páginas de pedidos" class="toolbar hidden">
+        <button type="button" class="btn" id="pecAnterior">Anterior</button>
+        <span id="pecPagina" class="muted"></span>
+        <button type="button" class="btn" id="pecSiguiente">Siguiente</button>
+      </nav>
+    </section>
+  </template>
+  
   <template id="tpl-sugerencias">
     <section class="stack" id="purchaseSuggestionsPage" style="min-width:0;">
       <style>
@@ -2006,6 +2057,89 @@ const set = (org) => {
 
 return { get, set, myOrgs, ensureCurrent, isAdmin };
     })();
+    
+    /* ===== Pedidos en camino ===== */
+    const PedidosEnCamino = (() => {
+      function comprobarEmpresa(empresaId) {
+        if (!empresaId || empresaId !== Org.get()?.id) {
+          throw new Error('Vuelva a abrir los pedidos de la empresa seleccionada.');
+        }
+      }
+
+      async function consultarRPC(nombre, empresaId, parametros, requiereAdmin = false) {
+        comprobarEmpresa(empresaId);
+        if (requiereAdmin && !Org.isAdmin()) {
+          throw new Error('Esta acción requiere permisos de administrador.');
+        }
+        const { data, error } = await sb.rpc(nombre, { ...parametros, p_org_id: empresaId });
+        if (error) throw error;
+        comprobarEmpresa(empresaId);
+        return data;
+      }
+
+      function camposPedido(pedido) {
+        return {
+          p_codigo: pedido.codigo,
+          p_nombre: pedido.nombre,
+          p_fecha_pedido: pedido.fechaPedido,
+          p_fecha_prevista: pedido.fechaPrevista || null,
+          p_precio_cliente: pedido.precioCliente === '' ? null : (pedido.precioCliente ?? null),
+          p_cantidad: pedido.cantidad
+        };
+      }
+
+      function listar(empresaId, filtros = {}) {
+        return consultarRPC('consultar_pedidos_en_camino', empresaId, {
+          p_busqueda: filtros.busqueda ?? '',
+          p_estado: filtros.estado ?? 'abiertos',
+          p_desde: filtros.desde || null,
+          p_hasta: filtros.hasta || null,
+          p_pagina: filtros.pagina ?? 1
+        });
+      }
+
+      function historial(empresaId, pedidoId, pagina = 1) {
+        return consultarRPC('consultar_historial_pedido_en_camino', empresaId, {
+          p_pedido_id: pedidoId,
+          p_pagina: pagina
+        });
+      }
+
+      function crear(empresaId, pedidoId, pedido) {
+        return consultarRPC('crear_pedido_en_camino', empresaId, {
+          p_pedido_id: pedidoId,
+          ...camposPedido(pedido)
+        }, true);
+      }
+
+      function editar(empresaId, pedidoId, version, pedido) {
+        return consultarRPC('editar_pedido_en_camino', empresaId, {
+          p_pedido_id: pedidoId,
+          p_version: version,
+          ...camposPedido(pedido)
+        }, true);
+      }
+
+      function cancelar(empresaId, pedidoId, version) {
+        return consultarRPC('cancelar_pedido_en_camino', empresaId, {
+          p_pedido_id: pedidoId,
+          p_version: version
+        }, true);
+      }
+
+      function confirmar(empresaId, pedidoId, version, confirmacionId, cantidad, observaciones) {
+        return consultarRPC('confirmar_recepcion_pedido', empresaId, {
+          p_pedido_id: pedidoId,
+          p_confirmacion_id: confirmacionId,
+          p_version: version,
+          p_cantidad_entrega: cantidad,
+          p_observaciones: observaciones ?? ''
+        });
+      }
+
+      return { listar, historial, crear, editar, cancelar, confirmar };
+    })();
+    
     
         /* ===== DB (Supabase) ===== */
     const DB = (() => {
@@ -4450,6 +4584,7 @@ case 'movimientos-deshechos': await renderMovimientosDeshechos(); break;
 case 'proformas': await renderProformas(); break;
 case 'clientes-espera': await renderClientesEspera(); break;
 case 'sugerencias': await renderSugerencias(); break;
+case 'pedidos-en-camino': await renderPedidosEnCamino(); break;
         case 'ajustes': await renderAjustes(); break;
         case 'historial': await renderHistorial(); break;
         default:
@@ -12736,6 +12871,572 @@ await cargarProformasActivas();
 }
     // ---- Sugerencias ----
 
+
+async function renderPedidosEnCamino(){
+      const plantilla = document.getElementById('tpl-pedidos-en-camino');
+      view.replaceChildren(plantilla.content.cloneNode(true));
+
+      const pagina = view.querySelector('#pedidosCaminoPage');
+      const empresaId = Org.get()?.id;
+      const formulario = pagina.querySelector('#pecFiltros');
+      const mensaje = pagina.querySelector('#pecMensaje');
+      const lista = pagina.querySelector('#pecLista');
+      const paginacion = pagina.querySelector('#pecPaginacion');
+      const anterior = pagina.querySelector('#pecAnterior');
+      const siguiente = pagina.querySelector('#pecSiguiente');
+      const indicador = pagina.querySelector('#pecPagina');
+      let filtros = { estado: 'abiertos' };
+      let numeroPagina = 1;
+      let solicitud = 0;
+
+      const estados = {
+        pendiente: 'Pendiente',
+        parcial: 'Recibido parcialmente',
+        faltante: 'Faltante / no llegó',
+        recibido: 'Recibido',
+        cancelado: 'Cancelado'
+      };
+
+      function fechaVisible(fecha){
+        if (!fecha) return 'Por confirmar';
+        const [anio, mes, dia] = fecha.split('-');
+        return [dia, mes, anio].join('/');
+      }
+
+      function tarjetaPedido(pedido){
+        const tarjeta = document.createElement('article');
+        tarjeta.className = 'card stack';
+        tarjeta.style.overflowWrap = 'anywhere';
+
+        const titulo = document.createElement('strong');
+        titulo.textContent = [pedido.codigo, pedido.nombre].filter(Boolean).join(' · ');
+        const datos = document.createElement('div');
+        datos.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,155px),1fr));gap:8px 16px;';
+
+        const saldo = pedido.cantidad - pedido.cantidad_recibida;
+        const campos = [
+          ['Estado', estados[pedido.estado]],
+          ['Fecha del pedido', fechaVisible(pedido.fecha_pedido)],
+          ['Llegada prevista', fechaVisible(pedido.fecha_prevista)],
+          ['Precio estimado al cliente (unidad)', pedido.precio_cliente == null
+            ? 'Por confirmar' : fmtMoney(pedido.precio_cliente)],
+          ['Unidades pedidas', pedido.cantidad],
+          ['Unidades recibidas', pedido.cantidad_recibida],
+          [pedido.estado === 'cancelado' ? 'Unidades canceladas' : 'Por recibir', saldo]
+        ];
+
+        for (const [etiqueta, valor] of campos){
+          const campo = document.createElement('div');
+          const nombre = document.createElement('small');
+          nombre.className = 'muted';
+          nombre.textContent = etiqueta;
+          const contenido = document.createElement('div');
+          contenido.textContent = valor;
+          campo.append(nombre, contenido);
+          datos.append(campo);
+        }
+
+        tarjeta.append(titulo, datos);
+        const acciones = document.createElement('div');
+        acciones.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;';
+        tarjeta.append(acciones);
+
+        if (['pendiente', 'parcial', 'faltante'].includes(pedido.estado) && saldo > 0){
+          const confirmar = document.createElement('button');
+          confirmar.type = 'button';
+          confirmar.className = 'btn btn-primary';
+          confirmar.textContent = 'Confirmar entrega';
+          acciones.append(confirmar);
+
+          confirmar.addEventListener('click', () => {
+            if (!tarjeta.isConnected || Org.get()?.id !== empresaId || pagina.querySelector('dialog[open]')) return;
+
+            const confirmacionId = crypto.randomUUID();
+            const dialogo = document.createElement('dialog');
+            dialogo.setAttribute('aria-labelledby', 'pecTituloEntrega');
+            dialogo.style.cssText = 'width:min(460px,92vw);max-height:90vh;box-sizing:border-box;overflow:auto;border:1px solid var(--border);border-radius:12px;padding:20px;';
+            dialogo.innerHTML = `
+              <form class="stack">
+                <h3 id="pecTituloEntrega">Confirmar entrega</h3>
+                <strong data-pieza style="overflow-wrap:anywhere;"></strong>
+                <div data-saldo class="muted"></div>
+                <label class="field"><span>Unidades recibidas en esta entrega</span>
+                  <input name="cantidad" type="number" inputmode="numeric" min="0" step="1" required autofocus>
+                  <small class="muted">Escriba 0 si no llegó ninguna unidad.</small>
+                </label>
+                <label class="field"><span>Observaciones (opcional)</span>
+                  <textarea class="input" name="nota" rows="3" maxlength="2000"></textarea>
+                </label>
+                <div data-resultado role="status"></div>
+                <p data-aviso role="status" class="muted" style="margin:0;"></p>
+                <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+                  <button type="button" class="btn">Volver</button>
+                  <button type="submit" class="btn btn-primary">Guardar confirmación</button>
+                </div>
+              </form>`;
+
+            const form = dialogo.querySelector('form');
+            const cantidad = form.elements.cantidad;
+            const nota = form.elements.nota;
+            const resultado = form.querySelector('[data-resultado]');
+            const aviso = form.querySelector('[data-aviso]');
+            form.querySelector('[data-pieza]').textContent = titulo.textContent;
+            form.querySelector('[data-saldo]').textContent =
+              'Pedidas: ' + pedido.cantidad + ' · Ya recibidas: ' + pedido.cantidad_recibida + ' · Por recibir: ' + saldo;
+            cantidad.max = String(saldo);
+
+            cantidad.addEventListener('input', () => {
+              resultado.textContent = '';
+              if (!cantidad.validity.valid) return;
+              const unidades = cantidad.valueAsNumber;
+              const restantes = saldo - unidades;
+              const tipo = unidades === 0 ? estados.faltante : restantes === 0 ? estados.recibido : estados.parcial;
+              resultado.textContent = 'Esta entrega: ' + tipo + '. Quedarán por recibir: ' + restantes + '.';
+              if (unidades === 0 && pedido.cantidad_recibida > 0){
+                resultado.textContent += ' El pedido seguirá como recibido parcialmente.';
+              }
+            });
+
+            let enviando = false;
+            let revisarLista = false;
+            form.querySelector('button[type="button"]').addEventListener('click', () => dialogo.close());
+            dialogo.addEventListener('cancel', event => {
+              if (enviando) event.preventDefault();
+            });
+            dialogo.addEventListener('close', () => {
+              dialogo.remove();
+              if (revisarLista && pagina.isConnected && Org.get()?.id === empresaId) cargar(numeroPagina);
+            }, { once: true });
+
+            form.addEventListener('submit', async event => {
+              event.preventDefault();
+              if (enviando || !form.reportValidity()) return;
+              enviando = true;
+              const unidades = cantidad.valueAsNumber;
+              const observaciones = nota.value.trim();
+              for (const control of form.elements) control.disabled = true;
+              aviso.textContent = 'Guardando confirmación…';
+              try {
+                const id = await PedidosEnCamino.confirmar(
+                  empresaId, pedido.id, pedido.edit_version, confirmacionId, unidades, observaciones
+                );
+                if (id !== confirmacionId) throw new Error('No se pudo verificar la confirmación.');
+              } catch (error) {
+                enviando = false;
+                revisarLista = true;
+                for (const control of form.elements) control.disabled = false;
+                aviso.textContent = (error?.message || 'No se pudo confirmar la entrega.') +
+                  ' Pulse Volver para consultar el estado actual.';
+                return;
+              }
+              revisarLista = false;
+              dialogo.close();
+              if (pagina.isConnected && Org.get()?.id === empresaId){
+                await cargar(numeroPagina);
+                if (pagina.isConnected && Org.get()?.id === empresaId){
+                  mensaje.textContent = 'Confirmación guardada. ' + mensaje.textContent;
+                }
+              }
+            });
+
+            pagina.append(dialogo);
+            dialogo.showModal();
+          });
+        }
+        
+        const verHistorial = document.createElement('button');
+        verHistorial.type = 'button';
+        verHistorial.className = 'btn';
+        verHistorial.textContent = 'Ver historial';
+        acciones.append(verHistorial);
+
+        verHistorial.addEventListener('click', () => {
+          if (!tarjeta.isConnected || Org.get()?.id !== empresaId || pagina.querySelector('dialog[open]')) return;
+
+          const dialogo = document.createElement('dialog');
+          dialogo.setAttribute('aria-labelledby', 'pecTituloHistorial');
+          dialogo.style.cssText = 'width:min(560px,94vw);max-height:90vh;box-sizing:border-box;overflow:auto;border:1px solid var(--border);border-radius:12px;padding:20px;overflow-wrap:anywhere;';
+          dialogo.innerHTML = `
+            <div class="stack">
+              <header class="toolbar" style="margin:0;">
+                <h3 id="pecTituloHistorial">Historial de entregas</h3>
+                <button type="button" class="btn" data-cerrar autofocus>Cerrar</button>
+              </header>
+              <strong data-pieza></strong>
+              <div data-mensaje role="status" class="muted"></div>
+              <button type="button" class="btn hidden" data-reintentar>Reintentar</button>
+              <div data-entregas class="stack"></div>
+              <nav data-nav class="toolbar hidden" aria-label="Páginas del historial">
+                <button type="button" class="btn" data-anterior>Anterior</button>
+                <span data-numero></span>
+                <button type="button" class="btn" data-siguiente>Siguiente</button>
+              </nav>
+            </div>`;
+
+          const entregas = dialogo.querySelector('[data-entregas]');
+          const aviso = dialogo.querySelector('[data-mensaje]');
+          const nav = dialogo.querySelector('[data-nav]');
+          const atras = dialogo.querySelector('[data-anterior]');
+          const adelante = dialogo.querySelector('[data-siguiente]');
+          const reintentar = dialogo.querySelector('[data-reintentar]');
+          let actual = 1;
+          let consulta = 0;
+
+          function mostrarEntrega(entrega){
+            const item = document.createElement('article');
+            item.className = 'card stack';
+            const estado = document.createElement('strong');
+            estado.textContent = estados[entrega.tipo];
+            const firma = document.createElement('div');
+            firma.textContent = fmtDate(entrega.registrado_at) + ' · ' + entrega.registrado_email;
+            const unidades = document.createElement('div');
+            unidades.textContent = 'Llegaron en esta entrega: ' + entrega.cantidad_recibida +
+              ' · Total recibido hasta entonces: ' + entrega.total_recibido + ' de ' + entrega.cantidad_pedida;
+            item.append(estado, firma, unidades);
+
+            if (entrega.observaciones){
+              const nota = document.createElement('div');
+              nota.style.whiteSpace = 'pre-wrap';
+              nota.textContent = 'Observación: ' + entrega.observaciones;
+              item.append(nota);
+            }
+            return item;
+          }
+
+          async function leerHistorial(numero){
+            actual = numero;
+            const turno = ++consulta;
+            entregas.replaceChildren();
+            nav.classList.add('hidden');
+            reintentar.classList.add('hidden');
+            aviso.textContent = 'Cargando historial…';
+            try {
+              const datos = await PedidosEnCamino.historial(empresaId, pedido.id, numero);
+              if (turno !== consulta || !dialogo.open || !dialogo.isConnected) return;
+              if (!datos || !Array.isArray(datos.filas) || !Number.isInteger(datos.total)
+                  || datos.total < 0 || !Number.isInteger(datos.por_pagina) || datos.por_pagina < 1){
+                throw new Error('No se pudo leer el historial.');
+              }
+              const ultima = Math.max(1, Math.ceil(datos.total / datos.por_pagina));
+              if (numero > ultima) return leerHistorial(ultima);
+              entregas.replaceChildren(...datos.filas.map(mostrarEntrega));
+              aviso.textContent = datos.total === 0 ? 'Todavía no se registraron entregas.'
+                : datos.total === 1 ? '1 confirmación' : datos.total + ' confirmaciones';
+              dialogo.querySelector('[data-numero]').textContent = 'Página ' + numero + ' de ' + ultima;
+              atras.disabled = numero === 1;
+              adelante.disabled = numero === ultima;
+              nav.classList.toggle('hidden', ultima === 1);
+            } catch (error) {
+              if (turno !== consulta || !dialogo.open || !dialogo.isConnected) return;
+              aviso.textContent = error?.message || 'No se pudo cargar el historial.';
+              reintentar.classList.remove('hidden');
+            }
+          }
+
+          dialogo.querySelector('[data-pieza]').textContent = titulo.textContent;
+          dialogo.querySelector('[data-cerrar]').addEventListener('click', () => dialogo.close());
+          dialogo.addEventListener('close', () => dialogo.remove(), { once: true });
+          atras.addEventListener('click', () => leerHistorial(actual - 1));
+          adelante.addEventListener('click', () => leerHistorial(actual + 1));
+          reintentar.addEventListener('click', () => leerHistorial(actual));
+          pagina.append(dialogo);
+          dialogo.showModal();
+          leerHistorial(1);
+        });
+        if (Org.isAdmin() && ['pendiente', 'parcial', 'faltante'].includes(pedido.estado)){
+          const editar = document.createElement('button');
+          editar.type = 'button';
+          editar.className = 'btn';
+          editar.textContent = 'Editar';
+          const cancelar = document.createElement('button');
+          cancelar.type = 'button';
+          cancelar.className = 'btn btn-danger';
+          cancelar.textContent = 'Cancelar pedido';
+          acciones.append(editar, cancelar);
+
+          editar.addEventListener('click', () => abrirAccionAdmin(false));
+          cancelar.addEventListener('click', () => abrirAccionAdmin(true));
+
+          function abrirAccionAdmin(esCancelacion){
+            if (!tarjeta.isConnected || Org.get()?.id !== empresaId || !Org.isAdmin()
+                || pagina.querySelector('dialog[open]')) return;
+
+            const dialogo = document.createElement('dialog');
+            dialogo.setAttribute('aria-labelledby', 'pecTituloAdmin');
+            dialogo.style.cssText = 'width:min(460px,92vw);max-height:90vh;box-sizing:border-box;overflow:auto;border:1px solid var(--border);border-radius:12px;padding:20px;';
+            const camposEdicion = `
+              <label class="field"><span>Nombre de la pieza</span>
+                <input name="nombre" required maxlength="300">
+              </label>
+              <label class="field"><span>Código (opcional)</span>
+                <input name="codigo" maxlength="100">
+              </label>
+              <label class="field"><span>Fecha del pedido</span>
+                <input type="date" name="fechaPedido" required>
+              </label>
+              <label class="field"><span>Llegada prevista (opcional)</span>
+                <input type="date" name="fechaPrevista">
+              </label>
+              <label class="field"><span>Precio unitario estimado para el cliente (Bs, opcional)</span>
+                <input type="number" inputmode="decimal" name="precioCliente" min="0" max="999999999999.99" step="0.01">
+              </label>
+              <label class="field"><span>Unidades pedidas</span>
+                <input type="number" inputmode="numeric" name="cantidad" max="2147483647" step="1" required>
+              </label>`;
+            dialogo.innerHTML = `
+              <form class="stack">
+                <h3 id="pecTituloAdmin">${esCancelacion ? 'Cancelar pedido' : 'Editar pedido'}</h3>
+                <strong data-pieza style="overflow-wrap:anywhere;"></strong>
+                <p data-saldo class="muted" style="margin:0;"></p>
+                ${esCancelacion ? '' : camposEdicion}
+                <p data-aviso role="status" style="margin:0;"></p>
+                <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+                  <button type="button" class="btn" autofocus>Volver</button>
+                  <button type="submit" class="btn ${esCancelacion ? 'btn-danger' : 'btn-primary'}">
+                    ${esCancelacion ? 'Confirmar cancelación' : 'Guardar cambios'}
+                  </button>
+                </div>
+              </form>`;
+
+            const form = dialogo.querySelector('form');
+            const campos = form.elements;
+            const aviso = form.querySelector('[data-aviso]');
+            form.querySelector('[data-pieza]').textContent = titulo.textContent;
+            form.querySelector('[data-saldo]').textContent = esCancelacion
+              ? 'Unidades ya recibidas: ' + pedido.cantidad_recibida + '. Se cancelarán las ' + saldo + ' unidades pendientes.'
+              : 'Unidades ya recibidas: ' + pedido.cantidad_recibida + ' de ' + pedido.cantidad + '.';
+
+            if (!esCancelacion){
+              campos.nombre.value = pedido.nombre;
+              campos.codigo.value = pedido.codigo || '';
+              campos.nombre.readOnly = campos.codigo.readOnly = pedido.estado !== 'pendiente';
+              campos.fechaPedido.value = pedido.fecha_pedido;
+              campos.fechaPrevista.value = pedido.fecha_prevista || '';
+              campos.precioCliente.value = pedido.precio_cliente ?? '';
+              campos.cantidad.min = String(Number(pedido.cantidad_recibida) + 1);
+              campos.cantidad.value = pedido.cantidad;
+              campos.fechaPrevista.min = campos.fechaPedido.value;
+              campos.fechaPedido.addEventListener('input', () => {
+                campos.fechaPrevista.min = campos.fechaPedido.value;
+              });
+            }
+
+            let enviando = false;
+            let revisarLista = false;
+            form.querySelector('button[type="button"]').addEventListener('click', () => dialogo.close());
+            dialogo.addEventListener('cancel', event => {
+              if (enviando) event.preventDefault();
+            });
+            dialogo.addEventListener('close', () => {
+              dialogo.remove();
+              if (revisarLista && pagina.isConnected && Org.get()?.id === empresaId) cargar(numeroPagina);
+            }, { once: true });
+
+            form.addEventListener('submit', async event => {
+              event.preventDefault();
+              if (enviando || !form.reportValidity()) return;
+              if (!esCancelacion && !campos.nombre.value.trim()){
+                aviso.textContent = 'Escriba el nombre de la pieza.';
+                campos.nombre.focus();
+                return;
+              }
+              enviando = true;
+              for (const control of campos) control.disabled = true;
+              aviso.textContent = esCancelacion ? 'Cancelando pedido…' : 'Guardando cambios…';
+              try {
+                let id;
+                if (esCancelacion){
+                  id = await PedidosEnCamino.cancelar(empresaId, pedido.id, pedido.edit_version);
+                } else {
+                  id = await PedidosEnCamino.editar(empresaId, pedido.id, pedido.edit_version, {
+                    nombre: campos.nombre.value.trim(),
+                    codigo: campos.codigo.value.trim(),
+                    fechaPedido: campos.fechaPedido.value,
+                    fechaPrevista: campos.fechaPrevista.value || null,
+                    precioCliente: campos.precioCliente.value || null,
+                    cantidad: campos.cantidad.valueAsNumber
+                  });
+                }
+                if (id !== pedido.id) throw new Error('No se pudo verificar el resultado.');
+              } catch (error) {
+                revisarLista = true;
+                enviando = false;
+                for (const control of campos) control.disabled = false;
+                aviso.textContent = (error?.message || 'No se pudo completar la operación.') +
+                  ' Pulse Volver para consultar el pedido actualizado.';
+                return;
+              }
+              revisarLista = false;
+              dialogo.close();
+              if (pagina.isConnected && Org.get()?.id === empresaId){
+                await cargar(numeroPagina);
+                if (pagina.isConnected && Org.get()?.id === empresaId){
+                  mensaje.textContent = (esCancelacion ? 'Pedido cancelado. ' : 'Pedido actualizado. ') + mensaje.textContent;
+                }
+              }
+            });
+
+            pagina.append(dialogo);
+            dialogo.showModal();
+          }
+        }
+        return tarjeta;
+      }
+
+      async function cargar(pedida = 1){
+        const turno = ++solicitud;
+        lista.replaceChildren();
+        paginacion.classList.add('hidden');
+        mensaje.textContent = 'Cargando pedidos…';
+        try {
+          const datos = await PedidosEnCamino.listar(empresaId, { ...filtros, pagina: pedida });
+          if (turno !== solicitud || !pagina.isConnected) return;
+          if (!datos || !Array.isArray(datos.filas) || !Number.isInteger(datos.total)
+              || datos.total < 0 || !Number.isInteger(datos.por_pagina) || datos.por_pagina < 1){
+            throw new Error('No se pudo leer la lista de pedidos.');
+          }
+
+          const ultima = Math.max(1, Math.ceil(datos.total / datos.por_pagina));
+          if (pedida > ultima) return cargar(ultima);
+          numeroPagina = pedida;
+          lista.replaceChildren(...datos.filas.map(tarjetaPedido));
+          mensaje.textContent = datos.total === 0 ? 'No hay pedidos con estos filtros.'
+            : datos.total === 1 ? '1 pedido encontrado' : datos.total + ' pedidos encontrados';
+          indicador.textContent = 'Página ' + numeroPagina + ' de ' + ultima;
+          anterior.disabled = numeroPagina === 1;
+          siguiente.disabled = numeroPagina === ultima;
+          paginacion.classList.toggle('hidden', ultima === 1);
+        } catch (error) {
+          if (turno !== solicitud || !pagina.isConnected) return;
+          mensaje.textContent = error?.message || 'No se pudieron cargar los pedidos.';
+        }
+      }
+
+      formulario.addEventListener('submit', event => {
+        event.preventDefault();
+        const campos = new FormData(formulario);
+        const desde = campos.get('desde');
+        const hasta = campos.get('hasta');
+        if (desde && hasta && desde > hasta){
+          const fin = formulario.elements.namedItem('hasta');
+          fin.setCustomValidity('La fecha final debe ser igual o posterior a la inicial.');
+          fin.reportValidity();
+          fin.setCustomValidity('');
+          return;
+        }
+        filtros = { busqueda: campos.get('busqueda').trim(), estado: campos.get('estado'), desde, hasta };
+        cargar(1);
+      });
+      formulario.addEventListener('reset', () => {
+        filtros = { estado: 'abiertos' };
+        cargar(1);
+      });
+      anterior.addEventListener('click', () => cargar(numeroPagina - 1));
+      siguiente.addEventListener('click', () => cargar(numeroPagina + 1));
+      
+      const nuevo = pagina.querySelector('#pecNuevo');
+      nuevo.classList.toggle('hidden', !Org.isAdmin());
+
+      nuevo.addEventListener('click', () => {
+        if (!Org.isAdmin() || Org.get()?.id !== empresaId || pagina.querySelector('dialog[open]')) return;
+
+        const pedidoId = crypto.randomUUID();
+        const dialogo = document.createElement('dialog');
+        dialogo.setAttribute('aria-labelledby', 'pecTituloNuevo');
+        dialogo.style.cssText = 'width:min(460px,92vw);max-height:90vh;box-sizing:border-box;overflow:auto;border:1px solid var(--border);border-radius:12px;padding:20px;';
+        dialogo.innerHTML = `
+          <form class="stack">
+            <h3 id="pecTituloNuevo">Nuevo pedido</h3>
+            <label class="field"><span>Nombre de la pieza</span>
+              <input name="nombre" maxlength="300" required autofocus>
+            </label>
+            <label class="field"><span>Código (opcional)</span>
+              <input name="codigo" maxlength="100">
+            </label>
+            <label class="field"><span>Fecha del pedido</span>
+              <input name="fechaPedido" type="date" required>
+            </label>
+            <label class="field"><span>Llegada prevista (opcional)</span>
+              <input name="fechaPrevista" type="date">
+            </label>
+            <label class="field"><span>Precio unitario estimado para el cliente (Bs, opcional)</span>
+              <input name="precioCliente" type="number" inputmode="decimal" min="0" max="999999999999.99" step="0.01">
+            </label>
+            <label class="field"><span>Unidades pedidas</span>
+              <input name="cantidad" type="number" inputmode="numeric" min="1" max="2147483647" step="1" required>
+            </label>
+            <p role="status" class="muted" style="margin:0;"></p>
+            <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+              <button type="button" class="btn">Cancelar</button>
+              <button type="submit" class="btn btn-primary">Guardar pedido</button>
+            </div>
+          </form>`;
+
+        const form = dialogo.querySelector('form');
+        const campos = form.elements;
+        const cancelar = form.querySelector('button[type="button"]');
+        const aviso = form.querySelector('[role="status"]');
+        const hoy = new Date();
+        const dos = valor => String(valor).padStart(2, '0');
+        campos.fechaPedido.value = [hoy.getFullYear(), dos(hoy.getMonth() + 1), dos(hoy.getDate())].join('-');
+        function actualizarFechaMinima(){
+          campos.fechaPrevista.min = campos.fechaPedido.value;
+        }
+        actualizarFechaMinima();
+        campos.fechaPedido.addEventListener('input', actualizarFechaMinima);
+
+        let enviando = false;
+        cancelar.addEventListener('click', () => dialogo.close());
+        dialogo.addEventListener('cancel', event => {
+          if (enviando) event.preventDefault();
+        });
+        dialogo.addEventListener('close', () => dialogo.remove(), { once: true });
+
+        form.addEventListener('submit', async event => {
+          event.preventDefault();
+          if (enviando || !form.reportValidity()) return;
+          const nombre = campos.nombre.value.trim();
+          if (!nombre){
+            aviso.textContent = 'Escriba el nombre de la pieza.';
+            campos.nombre.focus();
+            return;
+          }
+          const pedido = {
+            codigo: campos.codigo.value.trim(),
+            nombre,
+            fechaPedido: campos.fechaPedido.value,
+            fechaPrevista: campos.fechaPrevista.value || null,
+            precioCliente: campos.precioCliente.value || null,
+            cantidad: campos.cantidad.valueAsNumber
+          };
+          enviando = true;
+          for (const control of campos) control.disabled = true;
+          aviso.textContent = 'Guardando pedido…';
+          try {
+            const id = await PedidosEnCamino.crear(empresaId, pedidoId, pedido);
+            if (id !== pedidoId) throw new Error('No se pudo confirmar el pedido. Revise la lista.');
+          } catch (error) {
+            aviso.textContent = error?.message || 'No se pudo guardar el pedido.';
+            enviando = false;
+            for (const control of campos) control.disabled = false;
+            return;
+          }
+          dialogo.close();
+          if (pagina.isConnected && Org.get()?.id === empresaId){
+            await cargar(1);
+            if (pagina.isConnected && Org.get()?.id === empresaId){
+              mensaje.textContent = 'Pedido guardado. ' + mensaje.textContent;
+            }
+          }
+        });
+
+        pagina.append(dialogo);
+        dialogo.showModal();
+      });
+
+      await cargar(1);
+    }
+
     // ---- Sugerencias ----
     async function renderSugerencias(){
   const tpl = document.getElementById('tpl-sugerencias').content.cloneNode(true);
@@ -14629,6 +15330,11 @@ orgNewBtn.classList.add('hidden');
             'Lotes: ' + conteos.part_lots + '\n' +
             'Movimientos: ' + conteos.movements + '\n' +
             avisoConferencias + avisoEquivalencias +
+            (revision.incluye_pedidos_en_camino === true
+              ? 'Pedidos en camino: ' + conteos.incoming_orders + '\n' +
+                'Confirmaciones de entrega: ' + conteos.incoming_order_receipts + '\n\n'
+              : 'Este backup es anterior a Pedidos en camino. Al restaurarlo, ' +
+                'la empresa quedará sin pedidos en camino ni confirmaciones de entrega.\n\n') +
             'Se reemplazarán los datos de esta empresa por los del archivo. ' +
             'Los cambios y registros posteriores al backup se eliminarán.\n\n' +
             'Se guardará una copia del estado actual en la auditoría de restauraciones.\n\n' +
@@ -14663,6 +15369,8 @@ orgNewBtn.classList.add('hidden');
             'Conferencias: ' + (resultado.conteos.inventory_counts ?? 0) + '\n' +
 'Grupos de equivalencias: ' + (resultado.conteos.part_equivalence_groups ?? 0) + '\n' +
 'Vínculos de equivalencias: ' + (resultado.conteos.part_equivalence_members ?? 0) + '\n\n' +
+            'Pedidos en camino: ' + (resultado.conteos.incoming_orders ?? 0) + '\n' +
+            'Confirmaciones de entrega: ' + (resultado.conteos.incoming_order_receipts ?? 0) + '\n\n' +
             'La página se actualizará para cargar los datos recuperados.'
           );
 
