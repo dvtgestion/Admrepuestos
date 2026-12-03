@@ -1426,6 +1426,7 @@
               <option value="pendiente">Pendiente</option>
               <option value="parcial">Recibido parcialmente</option>
               <option value="faltante">Faltante / no llegó</option>
+<option value="cerrado_con_faltantes">Cerrado con faltantes</option>
               <option value="recibido">Recibido</option>
               <option value="cancelado">Cancelado</option>
             </select>
@@ -2127,13 +2128,14 @@ return { get, set, myOrgs, ensureCurrent, isAdmin };
         }, true);
       }
 
-      function confirmar(empresaId, pedidoId, version, confirmacionId, cantidad, observaciones) {
-        return consultarRPC('confirmar_recepcion_pedido', empresaId, {
+      function confirmar(empresaId, pedidoId, version, confirmacionId, cantidad, observaciones, cerrarConFaltantes = false) {
+        return consultarRPC('registrar_entrega_pedido', empresaId, {
           p_pedido_id: pedidoId,
           p_confirmacion_id: confirmacionId,
           p_version: version,
           p_cantidad_entrega: cantidad,
-          p_observaciones: observaciones ?? ''
+          p_observaciones: observaciones ?? '',
+          p_cerrar_con_faltantes: cerrarConFaltantes
         });
       }
 
@@ -12893,6 +12895,7 @@ async function renderPedidosEnCamino(){
         pendiente: 'Pendiente',
         parcial: 'Recibido parcialmente',
         faltante: 'Faltante / no llegó',
+        cerrado_con_faltantes: 'Cerrado con faltantes',
         recibido: 'Recibido',
         cancelado: 'Cancelado'
       };
@@ -12922,7 +12925,8 @@ async function renderPedidosEnCamino(){
             ? 'Por confirmar' : fmtMoney(pedido.precio_cliente)],
           ['Unidades pedidas', pedido.cantidad],
           ['Unidades recibidas', pedido.cantidad_recibida],
-          [pedido.estado === 'cancelado' ? 'Unidades canceladas' : 'Por recibir', saldo]
+          [pedido.estado === 'cerrado_con_faltantes' ? 'Unidades faltantes al cierre' :
+            pedido.estado === 'cancelado' ? 'Unidades canceladas' : 'Por recibir', saldo]
         ];
 
         for (const [etiqueta, valor] of campos){
@@ -12964,6 +12968,12 @@ async function renderPedidosEnCamino(){
                   <input name="cantidad" type="number" inputmode="numeric" min="0" step="1" required autofocus>
                   <small class="muted">Escriba 0 si no llegó ninguna unidad.</small>
                 </label>
+                <label class="field hidden" data-decision><span>¿Qué desea hacer con las unidades faltantes?</span>
+                  <select name="decision" class="input">
+                    <option value="esperar">Seguir esperando</option>
+                    <option value="cerrar">Cerrar con faltantes</option>
+                  </select>
+                </label>
                 <label class="field"><span>Observaciones (opcional)</span>
                   <textarea class="input" name="nota" rows="3" maxlength="2000"></textarea>
                 </label>
@@ -12985,17 +12995,30 @@ async function renderPedidosEnCamino(){
               'Pedidas: ' + pedido.cantidad + ' · Ya recibidas: ' + pedido.cantidad_recibida + ' · Por recibir: ' + saldo;
             cantidad.max = String(saldo);
 
-            cantidad.addEventListener('input', () => {
-              resultado.textContent = '';
-              if (!cantidad.validity.valid) return;
+            const decision = form.elements.decision;
+            function mostrarResultado(){
               const unidades = cantidad.valueAsNumber;
+              const valido = cantidad.validity.valid && Number.isInteger(unidades);
               const restantes = saldo - unidades;
+              const hayFaltantes = valido && restantes > 0;
+              form.querySelector('[data-decision]').classList.toggle('hidden', !hayFaltantes);
+              if (!hayFaltantes) decision.value = 'esperar';
+              resultado.textContent = '';
+              if (!valido) return;
+              if (decision.value === 'cerrar'){
+                resultado.textContent = 'El pedido se cerrará con ' +
+                  (pedido.cantidad_recibida + unidades) + ' de ' + pedido.cantidad +
+                  ' unidades recibidas. Faltantes: ' + restantes + '.';
+                return;
+              }
               const tipo = unidades === 0 ? estados.faltante : restantes === 0 ? estados.recibido : estados.parcial;
               resultado.textContent = 'Esta entrega: ' + tipo + '. Quedarán por recibir: ' + restantes + '.';
               if (unidades === 0 && pedido.cantidad_recibida > 0){
                 resultado.textContent += ' El pedido seguirá como recibido parcialmente.';
               }
-            });
+            }
+            cantidad.addEventListener('input', mostrarResultado);
+            decision.addEventListener('change', mostrarResultado);
 
             let enviando = false;
             let revisarLista = false;
@@ -13018,7 +13041,8 @@ async function renderPedidosEnCamino(){
               aviso.textContent = 'Guardando confirmación…';
               try {
                 const id = await PedidosEnCamino.confirmar(
-                  empresaId, pedido.id, pedido.edit_version, confirmacionId, unidades, observaciones
+                  empresaId, pedido.id, pedido.edit_version, confirmacionId, unidades, observaciones,
+                  unidades < saldo && decision.value === 'cerrar'
                 );
                 if (id !== confirmacionId) throw new Error('No se pudo verificar la confirmación.');
               } catch (error) {
@@ -13092,6 +13116,9 @@ async function renderPedidosEnCamino(){
             const unidades = document.createElement('div');
             unidades.textContent = 'Llegaron en esta entrega: ' + entrega.cantidad_recibida +
               ' · Total recibido hasta entonces: ' + entrega.total_recibido + ' de ' + entrega.cantidad_pedida;
+            if (entrega.tipo === 'cerrado_con_faltantes'){
+              unidades.textContent += ' · Faltantes al cierre: ' + (entrega.cantidad_pedida - entrega.total_recibido);
+            }
             item.append(estado, firma, unidades);
 
             if (entrega.observaciones){
