@@ -6991,6 +6991,39 @@ function createInventoryEquivalenceController({
       const addBtn = document.getElementById('addPartBtn');
       const formWrap = document.getElementById('partFormWrap');
       const form = document.getElementById('partForm');
+      // Las cuatro acciones manuales de Inventario son exclusivas del administrador.
+      const accionesAdminInventario = [
+        'button[data-act="edit"]',
+        'button[data-act="del"]',
+        'button[data-edit-lot]',
+        'button[data-remove-lot]'
+      ];
+
+      if (!Org.isAdmin()){
+        const estilo = document.createElement('style');
+        estilo.textContent = accionesAdminInventario
+          .map(selector => '#partsTbody ' + selector)
+          .join(', ') + ' { display: none !important; }';
+        tbody.closest('table').after(estilo);
+      }
+
+      function bloquearAccionInventario(evento){
+        evento.preventDefault();
+        evento.stopImmediatePropagation();
+        alert('Solo los administradores pueden editar o eliminar piezas y lotes.');
+      }
+
+      tbody.addEventListener('click', evento => {
+        if (!Org.isAdmin() && evento.target.closest(accionesAdminInventario.join(', '))){
+          bloquearAccionInventario(evento);
+        }
+      }, true);
+
+      form.addEventListener('submit', evento => {
+        if (!Org.isAdmin() && form.elements.namedItem('id')?.value){
+          bloquearAccionInventario(evento);
+        }
+      }, true);
       const summary = document.getElementById('partFormSummary');
       const cancelBtn = document.getElementById('cancelEdit');
       const filterAlm = document.getElementById('filterAlmacen');
