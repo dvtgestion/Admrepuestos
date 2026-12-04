@@ -2683,74 +2683,27 @@ async function getInventoryExportData(){
   };
 }
 
-async function removeLotWithAudit(lotId){
-  if(!lotId) throw new Error('Lote inválido');
-
-  // Buscar lote
-  const { data: lot, error: e1 } = await sb.from('part_lots')
-    .select('id, part_id, qty, costo_unit, precio_unit')
-    .eq('org_id', orgId())
-    .eq('id', lotId)
-    .maybeSingle();
-
-  if(e1) throw e1;
-  if(!lot) throw new Error('Lote no encontrado');
-
-  const qtyToRemove = Number(lot.qty || 0);
-
-  if(qtyToRemove <= 0){
-    throw new Error('Este lote ya está vacío.');
+async function removeLotWithAudit(lotId, editVersion){
+  if(!Org.isAdmin()){
+    throw new Error('Solo un administrador puede eliminar lotes.');
   }
 
-  // Buscar peça
-  const { data: part, error: e2 } = await sb.from('parts')
-    .select('id, codigo, nombre, almacen, stock')
-    .eq('org_id', orgId())
-    .eq('id', lot.part_id)
-    .maybeSingle();
+  const version = String(editVersion ?? '');
+  if(!lotId || !/^[1-9]\d*$/.test(version)){
+    throw new Error('Actualice los datos del lote antes de eliminarlo.');
+  }
 
-  if(e2) throw e2;
-  if(!part) throw new Error('Pieza no encontrada');
-
-    // Zerar o lote em vez de apagar definitivamente
-  const { error: e3 } = await sb.from('part_lots')
-    .update({ qty: 0 })
-    .eq('org_id', orgId())
-    .eq('id', lot.id);
-
-  if(e3) throw e3;
-
-  // Recalcular stock, costo e precio base usando os lotes ativos restantes
-  const synced = await syncPartStockAndBaseFromLots(part.id);
-  const newStock = synced.stock;
-
-  // Registrar auditoria em movements
-  const u = Auth.currentUser();
-
-  const { error: e5 } = await sb.from('movements').insert({
-    org_id: orgId(),
-    pieza_id: part.id,
-    codigo: part.codigo,
-    nombre: part.nombre,
-    almacen: part.almacen || '',
-    tipo: 'ajuste',
-    cantidad: qtyToRemove,
-    referencia: `AJUSTE: eliminación manual del lote ${lot.id}`,
-    usuario: u ? u.email : '',
-    costo_unit: Number(lot.costo_unit || 0),
-    precio_unit: Number(lot.precio_unit || 0),
-    lote_id: lot.id
+  const { data, error } = await sb.rpc('eliminar_lote_seguro', {
+    p_org_id: orgId(),
+    p_lote_id: lotId,
+    p_version: version
   });
 
-  if(e5) throw e5;
-
-  await recomputeMetrics(part.id);
-
-  return {
-    partId: part.id,
-    qtyRemoved: qtyToRemove,
-    newStock
-  };
+  if(error) throw error;
+  if(data?.ok !== true){
+    throw new Error('No se pudo confirmar la eliminación. Actualice los datos del lote.');
+  }
+  return data;
 }
 
 async function editLotWithAudit({
@@ -7266,6 +7219,7 @@ function partHasAlmacen(p, almacen){
         <button 
           class="btn btn-danger"
           data-remove-lot="${l.id}"
+          data-lot-version="${l.edit_version}"
           style="height:28px; padding:2px 8px; font-size:12px; margin-left:6px;">
           Eliminar lote
         </button>
@@ -7472,7 +7426,7 @@ await paint();
     }
 
     try{
-      await DB.removeLotWithAudit(lotId);
+      await DB.removeLotWithAudit(lotId, btnRemove.getAttribute('data-lot-version'));
 
       parts = await DB.listParts();
 allLots = await DB.listAllLots(50000);
