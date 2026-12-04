@@ -2873,14 +2873,40 @@ nombres_alternativos: String(part.nombresAlternativos || '').trim() || null,
 
       // >>> AJUSTADO para apagar também lotes, movimentos e historial de precios da peça
       async function deletePart(id){
+        if(!Org.isAdmin()){
+          throw new Error('Solo un administrador puede eliminar piezas.');
+        }
+
         const oid = orgId();
-        // borrar dependentes primeiro
-        await sb.from('price_history').delete().eq('org_id', oid).eq('pieza_id', id);
-        await sb.from('movements').delete().eq('org_id', oid).eq('pieza_id', id);
-        await sb.from('part_lots').delete().eq('org_id', oid).eq('part_id', id);
-        // por último a peça
-        const { error } = await sb.from('parts').delete().eq('id', id).eq('org_id', oid);
+        const { data, error } = await sb.rpc('eliminar_pieza_inventario', {
+          p_org_id: oid,
+          p_pieza_id: id
+        });
+
         if(error) throw error;
+        if(data?.ok !== true || data.partId !== id){
+          throw new Error('No se pudo confirmar la eliminación. Actualice el inventario.');
+        }
+
+        // La pieza ya fue eliminada en la base de datos.
+        const path = data.imagePath;
+        if(!path) return '';
+
+        const prefix = oid + '/' + id + '/';
+        const name = typeof path === 'string' && path.startsWith(prefix)
+          ? path.slice(prefix.length)
+          : '';
+        if(!/^[\w.-]+$/.test(name) || name === '.' || name === '..'){
+          return 'Pieza eliminada. Revise la ruta de su imagen en Storage.';
+        }
+
+        try{
+          const removed = await sb.storage.from('part_images').remove([path]);
+          if(!removed.error && removed.data?.length > 0) return '';
+        }catch{
+          // Un fallo de Storage no revierte la eliminación de la pieza.
+        }
+        return 'Pieza eliminada. No se pudo confirmar la eliminación de su imagen.';
       }
 
       // ---- Movimientos ----
@@ -7971,17 +7997,26 @@ precioInput.title = avisoPrecio;
 
         // 4. AÇÃO: ELIMINAR
         if(act === 'del'){
-          const p = parts.find(x => x.id === id);
-          if(!confirm('¿Eliminar esta pieza? Esto borrará también sus lotes y movimientos.')) return;
+          if(!confirm('¿Eliminar esta pieza? También se borrarán sus lotes, movimientos e historial de precios.')) return;
+
+          let aviso;
           try{
-            if(p?.imagePath){ try{ await DB.deletePartImage(p.imagePath); }catch(e){} }
-            await DB.deletePart(id);
+            aviso = await DB.deletePart(id);
+          }catch(err){
+            alert(err.message || 'No se pudo confirmar la eliminación. Actualice el inventario.');
+            return;
+          }
+
+          if(aviso) alert(aviso);
+          try{
             parts = await DB.listParts();
-allLots = await DB.listAllLots(50000);
-buildFilters();
-buildSuggestors();
-await paint();
-          }catch(err){ alert(err.message || 'No se pudo eliminar'); }
+            allLots = await DB.listAllLots(50000);
+            buildFilters();
+            buildSuggestors();
+            await paint();
+          }catch{
+            alert('La pieza fue eliminada. Actualice el inventario para ver los cambios.');
+          }
         }
       });
       
