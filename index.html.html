@@ -2975,6 +2975,45 @@ async function listMovesByPeriod(from, toExclusive){
         return data || [];
       }
       
+      async function registrarEntradaSegura({
+        empresaId, usuarioId, solicitudId, piezaId,
+        cantidad, almacen, costoUnit, precioUnit, referencia
+      }){
+        if(!empresaId || !usuarioId || orgId() !== empresaId ||
+           Auth.currentUser()?.id !== usuarioId){
+          throw new Error('La empresa o la sesión cambió. Vuelva a abrir Movimientos.');
+        }
+        if(!solicitudId || !piezaId || !Number.isInteger(cantidad) ||
+           cantidad <= 0 || cantidad > 2147483647){
+          throw new Error('Revise la pieza y la cantidad de la entrada.');
+        }
+        for(const valor of [costoUnit, precioUnit]){
+          if(valor != null && (!Number.isFinite(valor) || valor < 0)){
+            throw new Error('Ingrese un costo y un precio válidos.');
+          }
+        }
+
+        const { data, error } = await sb.rpc('registrar_entrada_segura', {
+          p_org_id: empresaId,
+          p_pieza_id: piezaId,
+          p_solicitud_id: solicitudId,
+          p_cantidad: cantidad,
+          p_almacen: String(almacen ?? '').trim(),
+          p_costo_unit: costoUnit ?? null,
+          p_precio_unit: precioUnit ?? null,
+          p_referencia: String(referencia ?? '').trim()
+        });
+        if(error) throw error;
+
+        if(data?.ok !== true || data.lote_id !== solicitudId ||
+           typeof data.repetida !== 'boolean' ||
+           typeof data.movimiento_id !== 'string' ||
+           !/^[1-9]\d*$/.test(data.movimiento_id)){
+          throw new Error('No se pudo confirmar la entrada. Reintente con la misma solicitud.');
+        }
+        return data;
+      }
+      
       async function applyMovement({piezaId, tipo, cantidad, referencia, usuarioEmail, costoUnit, precioUnit, loteId, almacen}){
   const { data: p, error: e1 } = await sb.from('parts')
     .select('id, stock, codigo, nombre, almacen, costo, precio')
