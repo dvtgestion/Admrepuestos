@@ -3014,86 +3014,46 @@ async function listMovesByPeriod(from, toExclusive){
         return data;
       }
       
-      async function applyMovement({piezaId, tipo, cantidad, referencia, usuarioEmail, costoUnit, precioUnit, loteId, almacen}){
-  const { data: p, error: e1 } = await sb.from('parts')
-    .select('id, stock, codigo, nombre, almacen, costo, precio')
-    .eq('id', piezaId)
-    .eq('org_id', orgId())
-    .maybeSingle();
+      async function registrarEntradaSegura({
+        empresaId, usuarioId, solicitudId, piezaId,
+        cantidad, almacen, costoUnit, precioUnit, referencia
+      }){
+        if(!empresaId || !usuarioId || orgId() !== empresaId ||
+           Auth.currentUser()?.id !== usuarioId){
+          throw new Error('La empresa o la sesión cambió. Vuelva a abrir Movimientos.');
+        }
+        if(!solicitudId || !piezaId || !Number.isInteger(cantidad) ||
+           cantidad <= 0 || cantidad > 2147483647){
+          throw new Error('Revise la pieza y la cantidad de la entrada.');
+        }
+        for(const valor of [costoUnit, precioUnit]){
+          if(valor != null && (!Number.isFinite(valor) || valor < 0)){
+            throw new Error('Ingrese un costo y un precio válidos.');
+          }
+        }
 
-  if(e1) throw e1;
-  if(!p) throw new Error('Pieza no encontrada');
+        const { data, error } = await sb.rpc('registrar_entrada_segura', {
+          p_org_id: empresaId,
+          p_pieza_id: piezaId,
+          p_solicitud_id: solicitudId,
+          p_cantidad: cantidad,
+          p_almacen: String(almacen ?? '').trim(),
+          p_costo_unit: costoUnit ?? null,
+          p_precio_unit: precioUnit ?? null,
+          p_referencia: String(referencia ?? '').trim()
+        });
+        if(error) throw error;
 
-  const q = Number(cantidad||0);
-  if(!(q>0)) throw new Error('Cantidad inválida');
-
-  if(tipo === 'entrada'){
-    const c = (costoUnit != null) ? Number(costoUnit) : Number(p.costo||0);
-    const pr = (precioUnit != null) ? Number(precioUnit) : Number(p.precio||0);
-    const alm = String(almacen || p.almacen || '').trim();
-
-    if(!alm){
-      throw new Error('Seleccione o escriba el almacén de entrada.');
-    }
-
-    const lot = await createLot({
-      partId: p.id,
-      qty: q,
-      almacen: alm,
-      costo_unit: c,
-      precio_unit: pr
-    });
-
-    await syncPartStockAndBaseFromLots(p.id);
-
-    const { error: insErr } = await sb.from('movements').insert({
-      org_id: orgId(),
-      pieza_id: p.id,
-      codigo: p.codigo,
-      nombre: p.nombre,
-      almacen: alm,
-      tipo: 'entrada',
-      cantidad: q,
-      referencia: referencia || '',
-      usuario: usuarioEmail || '',
-      costo_unit: c,
-      precio_unit: pr,
-      lote_id: lot.id
-    });
-
-    if(insErr) throw insErr;
-
-  }else{
-    if(!loteId){
-      throw new Error('Seleccione el lote para la salida');
-    }
-
-    const { data, error } = await sb.rpc(
-      'registrar_salida_segura',
-      {
-        p_org_id: orgId(),
-        p_pieza_id: piezaId,
-        p_lote_id: loteId,
-        p_cantidad: q,
-        p_referencia: referencia || '',
-        p_usuario: usuarioEmail || '',
-        p_precio_unit:
-          precioUnit != null
-            ? Number(precioUnit)
-            : null
+        if(data?.ok !== true || data.lote_id !== solicitudId ||
+           typeof data.repetida !== 'boolean' ||
+           typeof data.movimiento_id !== 'string' ||
+           !/^[1-9]\d*$/.test(data.movimiento_id)){
+          throw new Error('No se pudo confirmar la entrada. Reintente con la misma solicitud.');
+        }
+        return data;
       }
-    );
-
-    if(error) throw error;
-
-    if(!data || data.ok !== true){
-      throw new Error('No se pudo registrar la salida.');
-    }
-  }
-
-  await recomputeMetrics(piezaId);
-}
-
+      
+      
       // Corrige uma SALIDA existente sin cambiar su fecha ni su ID.
       // La función SQL devuelve el repuesto anterior,
       // descuenta el correcto y actualiza el mismo movimiento.
@@ -9462,6 +9422,145 @@ dTo.setDate(dTo.getDate() + 1);
       
       tipoSel.addEventListener('change', toggleMoveFields);
 
+      const entradaOrg = Org.get()?.id;
+      const entradaUsuario = Auth.currentUser()?.id;
+      const prefijoEntrada = 'admrepuestos:entrada:v1:' + entradaOrg + ':' + entradaUsuario + ':';
+      const avisosEntrada = document.createElement('section');
+      avisosEntrada.hidden = true;
+      moveForm.before(avisosEntrada);
+
+      function contextoEntradaActual(){
+        return moveForm.isConnected && entradaOrg && entradaUsuario &&
+          Org.get()?.id === entradaOrg && Auth.currentUser()?.id === entradaUsuario;
+      }
+
+      function entradasPendientes(){
+        const pendientes = [];
+        for(let i = 0; i < localStorage.length; i++){
+          const key = localStorage.key(i);
+          if(!key?.startsWith(prefijoEntrada)) continue;
+          const raw = localStorage.getItem(key);
+          if(raw === null) continue;
+          const entrada = JSON.parse(raw);
+          if(key !== prefijoEntrada + entrada.solicitudId ||
+             entrada.empresaId !== entradaOrg || entrada.usuarioId !== entradaUsuario){
+            throw new Error('Revise los datos locales de la entrada pendiente.');
+          }
+          pendientes.push(entrada);
+        }
+        return pendientes;
+      }
+
+      function mostrarPendientes(){
+        avisosEntrada.replaceChildren();
+        avisosEntrada.hidden = true;
+        if(!contextoEntradaActual()) return;
+        try{
+          for(const entrada of entradasPendientes()){
+            const fila = document.createElement('p');
+            const texto = document.createElement('span');
+            texto.textContent = 'Entrada por confirmar: ' + entrada.nombre +
+              ' · ' + entrada.cantidad + ' ud. · ' + entrada.almacen +
+              ' · ' + new Date(entrada.fechaLocal).toLocaleString() + ' ';
+            const verificar = document.createElement('button');
+            verificar.type = 'button';
+            verificar.className = 'btn';
+            verificar.textContent = 'Reintentar entrada';
+            verificar.onclick = () => enviarEntrada(entrada, true);
+            const quitar = document.createElement('button');
+            quitar.type = 'button';
+            quitar.className = 'btn btn-ghost';
+            quitar.textContent = 'Quitar aviso';
+            quitar.onclick = () => {
+              if(moveSubmitting || !contextoEntradaActual()) return;
+              if(!confirm('¿Ya revisó Movimientos? Quitar este aviso no cancela ni revierte una entrada registrada.')) return;
+              localStorage.removeItem(prefijoEntrada + entrada.solicitudId);
+              mostrarPendientes();
+            };
+            fila.append(texto, verificar, ' ', quitar);
+            avisosEntrada.append(fila);
+          }
+        }catch{
+          avisosEntrada.textContent = 'No se pueden leer las entradas pendientes en este navegador.';
+        }
+        avisosEntrada.hidden = !avisosEntrada.hasChildNodes();
+      }
+
+      async function enviarEntrada(entrada, reintento){
+        if(moveSubmitting || !contextoEntradaActual()) return;
+        const etiqueta = moveApplyBtn.textContent;
+        moveSubmitting = true;
+        moveApplyBtn.disabled = true;
+        moveApplyBtn.textContent = 'Registrando entrada…';
+        let guardada = false;
+        let confirmada = false;
+        try{
+          const clave = prefijoEntrada + entrada.solicitudId;
+          if(reintento){
+            if(localStorage.getItem(clave) === null) return;
+            if(!confirm('¿Confirmar esta entrada? Si ya fue registrada, se recuperará el mismo movimiento. Si no, se registrará ahora.')) return;
+          }else{
+            if(entradasPendientes().some(p => p.piezaId === entrada.piezaId)){
+              alert('Hay una entrada por confirmar para esta pieza. Revise el aviso antes de registrar otra.');
+              return;
+            }
+            localStorage.setItem(clave, JSON.stringify(entrada));
+          }
+          guardada = true;
+          const resultado = await DB.applyMovement(entrada);
+          confirmada = true;
+          let avisoLocal = '';
+          try{ localStorage.removeItem(clave); }
+          catch{ avisoLocal = ' No se pudo quitar el aviso de este navegador.'; }
+          if(!contextoEntradaActual()) return;
+
+          // Limpiar el formulario de esta entrada antes de actualizar las listas.
+          const actual = new FormData(moveForm);
+          const almacenActual = String(actual.get('almacen') || '').trim() ||
+            String(parts.find(p => p.id === entrada.piezaId)?.almacen || '').trim();
+          if(tipoSel.value === 'entrada' && partIdInput.value === entrada.piezaId &&
+             Number(actual.get('cantidad')) === entrada.cantidad &&
+             String(actual.get('referencia') || '').trim() === entrada.referencia &&
+             almacenActual === entrada.almacen &&
+             (entradaCosto.value === '' ? null : Number(entradaCosto.value)) === entrada.costoUnit &&
+             (entradaPrecio.value === '' ? null : Number(entradaPrecio.value)) === entrada.precioUnit){
+            moveForm.reset();
+            partIdInput.value = '';
+            partDisplay.value = '';
+            toggleMoveFields();
+          }
+          let mensaje = resultado.repetida ? 'Entrada ya registrada.' : 'Entrada registrada.';
+          try{
+            const nuevasPiezas = await DB.listParts();
+            const nuevosLotes = await DB.listAllLots(50000);
+            if(!contextoEntradaActual()) return;
+            parts = nuevasPiezas;
+            allLots = nuevosLotes;
+            buildAlmacenOptions();
+            if(!await reloadMovesByPeriod()) mensaje += ' Actualice el historial.';
+          }catch{
+            mensaje += ' Actualice la pantalla para ver los datos.';
+          }
+          if(contextoEntradaActual()) alert(mensaje + ' Movimiento #' + resultado.movimiento_id + '.' + avisoLocal);
+        }catch(err){
+          if(contextoEntradaActual()){
+            const detalle = err?.message || 'Error de conexión.';
+            if(confirmada) alert('Entrada registrada. Actualice la pantalla para ver los cambios.');
+            else if(guardada) alert(detalle + ' Revise el aviso y use Reintentar entrada para conservar la misma solicitud.');
+            else alert('No se envió la entrada. ' + detalle);
+          }
+        }finally{
+          moveSubmitting = false;
+          if(moveApplyBtn.isConnected){
+            moveApplyBtn.disabled = false;
+            moveApplyBtn.textContent = etiqueta;
+            mostrarPendientes();
+          }
+        }
+      }
+
+      mostrarPendientes();
+
       moveForm.addEventListener('submit', async (e)=>{
   e.preventDefault();
 
@@ -9478,6 +9577,27 @@ dTo.setDate(dTo.getDate() + 1);
         if(!piezaId || !tipo || !(cantidad>0)){ 
   alert('Complete los campos (seleccione pieza y cantidad)'); 
   return; 
+}
+
+if(tipo === 'entrada'){
+  const costo = entradaCosto.value === '' ? null : Number(entradaCosto.value);
+  const precio = entradaPrecio.value === '' ? null : Number(entradaPrecio.value);
+  if(!Number.isInteger(cantidad) || cantidad > 2147483647 ||
+     [costo, precio].some(v => v !== null && (!Number.isFinite(v) || v < 0))){
+    alert('Revise la cantidad, el costo y el precio de la entrada.');
+    return;
+  }
+  if(!contextoEntradaActual()) return;
+  const pieza = parts.find(p => p.id === piezaId);
+  const almacen = almacenMov || String(pieza?.almacen || '').trim();
+  if(!almacen){ alert('Seleccione o escriba el almacén de entrada.'); return; }
+  await enviarEntrada({
+    tipo, empresaId: entradaOrg, usuarioId: entradaUsuario, solicitudId: crypto.randomUUID(),
+    piezaId, nombre: partDisplay.value || pieza?.nombre || piezaId,
+    cantidad, almacen, costoUnit: costo, precioUnit: precio, referencia,
+    fechaLocal: new Date().toISOString()
+  }, false);
+  return;
 }
 
 moveSubmitting = true;
@@ -9498,10 +9618,6 @@ try{
   almacen: almacenMov
 };
 
-          if(tipo==='entrada'){
-            payload.costoUnit = (entradaCosto.value !== '') ? Number(entradaCosto.value) : null;
-            payload.precioUnit = (entradaPrecio.value !== '') ? Number(entradaPrecio.value) : null;
-          }else{ // salida
             const loteId = salidaLoteSel.value;
             if(!loteId){ alert('Seleccione un lote para la salida'); return; }
             payload.loteId = loteId;
@@ -9509,7 +9625,6 @@ try{
             if(!isNaN(calcPrice) && calcPrice >= 0){
                 payload.precioUnit = calcPrice;
             }
-          }
 
           await DB.applyMovement(payload);
 
