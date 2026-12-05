@@ -3014,44 +3014,51 @@ async function listMovesByPeriod(from, toExclusive){
         return data;
       }
       
-      async function registrarEntradaSegura({
-        empresaId, usuarioId, solicitudId, piezaId,
-        cantidad, almacen, costoUnit, precioUnit, referencia
-      }){
-        if(!empresaId || !usuarioId || orgId() !== empresaId ||
-           Auth.currentUser()?.id !== usuarioId){
-          throw new Error('La empresa o la sesión cambió. Vuelva a abrir Movimientos.');
-        }
-        if(!solicitudId || !piezaId || !Number.isInteger(cantidad) ||
-           cantidad <= 0 || cantidad > 2147483647){
-          throw new Error('Revise la pieza y la cantidad de la entrada.');
-        }
-        for(const valor of [costoUnit, precioUnit]){
-          if(valor != null && (!Number.isFinite(valor) || valor < 0)){
-            throw new Error('Ingrese un costo y un precio válidos.');
-          }
-        }
+      async function applyMovement(payload){
+  if(payload.tipo === 'entrada') return registrarEntradaSegura(payload);
 
-        const { data, error } = await sb.rpc('registrar_entrada_segura', {
-          p_org_id: empresaId,
-          p_pieza_id: piezaId,
-          p_solicitud_id: solicitudId,
-          p_cantidad: cantidad,
-          p_almacen: String(almacen ?? '').trim(),
-          p_costo_unit: costoUnit ?? null,
-          p_precio_unit: precioUnit ?? null,
-          p_referencia: String(referencia ?? '').trim()
-        });
-        if(error) throw error;
+  const { piezaId, tipo, cantidad, referencia, usuarioEmail, precioUnit, loteId } = payload;
+  if(tipo !== 'salida') throw new Error('Tipo de movimiento inválido.');
+  const { data: p, error: e1 } = await sb.from('parts')
+    .select('id, stock, codigo, nombre, almacen, costo, precio')
+    .eq('id', piezaId)
+    .eq('org_id', orgId())
+    .maybeSingle();
 
-        if(data?.ok !== true || data.lote_id !== solicitudId ||
-           typeof data.repetida !== 'boolean' ||
-           typeof data.movimiento_id !== 'string' ||
-           !/^[1-9]\d*$/.test(data.movimiento_id)){
-          throw new Error('No se pudo confirmar la entrada. Reintente con la misma solicitud.');
-        }
-        return data;
-      }
+  if(e1) throw e1;
+  if(!p) throw new Error('Pieza no encontrada');
+
+  const q = Number(cantidad||0);
+  if(!(q>0)) throw new Error('Cantidad inválida');
+
+  if(!loteId){
+    throw new Error('Seleccione el lote para la salida');
+  }
+
+  const { data, error } = await sb.rpc(
+    'registrar_salida_segura',
+    {
+      p_org_id: orgId(),
+      p_pieza_id: piezaId,
+      p_lote_id: loteId,
+      p_cantidad: q,
+      p_referencia: referencia || '',
+      p_usuario: usuarioEmail || '',
+      p_precio_unit:
+        precioUnit != null
+          ? Number(precioUnit)
+          : null
+    }
+  );
+
+  if(error) throw error;
+
+  if(!data || data.ok !== true){
+    throw new Error('No se pudo registrar la salida.');
+  }
+
+  await recomputeMetrics(piezaId);
+}
       
       
       // Corrige uma SALIDA existente sin cambiar su fecha ni su ID.
