@@ -2814,26 +2814,13 @@ nombres_alternativos: String(part.nombresAlternativos || '').trim() || null,
   if(prevErr) throw prevErr;
   if(!prev) throw new Error('Pieza no encontrada');
 
-  // Recalcular stock pela soma dos lotes
-  const { data: lots, error: lotsErr } = await sb.from('part_lots')
-    .select('qty')
-    .eq('org_id', orgId())
-    .eq('part_id', part.id);
-
-  if(lotsErr) throw lotsErr;
-
-  const totalStock = (lots || []).reduce((s, l) => s + Number(l.qty || 0), 0);
-
-  // Al editar una pieza, conservar el costo y el precio existentes.
+  // La edición de la ficha conserva el stock, el costo y el precio.
   const datosEdicion = { ...base };
   delete datosEdicion.costo;
   delete datosEdicion.precio;
 
   const { error } = await sb.from('parts')
-    .update({
-      ...datosEdicion,
-      stock: totalStock
-    })
+    .update(datosEdicion)
     .eq('id', part.id)
     .eq('org_id', orgId());
 
