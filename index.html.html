@@ -3022,29 +3022,44 @@ async function listMovesByPeriod(from, toExclusive){
     throw new Error('Seleccione el lote para la salida');
   }
 
-  const { data, error } = await sb.rpc(
-    'registrar_salida_segura',
-    {
-      p_org_id: orgId(),
-      p_pieza_id: piezaId,
-      p_lote_id: loteId,
-      p_cantidad: q,
-      p_referencia: referencia || '',
-      p_usuario: usuarioEmail || '',
-      p_precio_unit:
-        precioUnit != null
-          ? Number(precioUnit)
-          : null
-    }
-  );
+  const parametros = {
+    p_org_id: orgId(),
+    p_pieza_id: piezaId,
+    p_lote_id: loteId,
+    p_cantidad: q,
+    p_referencia: referencia || '',
+    p_usuario: usuarioEmail || '',
+    p_precio_unit: precioUnit != null ? Number(precioUnit) : null
+  };
 
-  if(error) throw error;
+  const aviso =
+    '⚠️ La venta podría estar registrada.\n\n' +
+    'No vuelva a registrar la salida sin antes actualizar la página y verificar el historial de Movimientos. Esto evitará duplicar la venta.';
 
-  if(!data || data.ok !== true){
-    throw new Error('No se pudo registrar la salida.');
+  let respuesta;
+  try{
+    respuesta = await sb.rpc('registrar_salida_segura', parametros);
+  }catch{
+    throw new Error(aviso);
   }
 
-  await recomputeMetrics(piezaId);
+  const error = respuesta?.error;
+  if(error){
+    // Las validaciones de la función SQL devuelven un motivo concreto.
+    if(/^(P0001|42501|22[A-Z0-9]{3}|23[A-Z0-9]{3})$/.test(error.code || '')){
+      throw new Error(error.message || 'La base de datos rechazó la salida.');
+    }
+    throw new Error(aviso);
+  }
+  if(respuesta?.data?.ok !== true) throw new Error(aviso);
+
+  // La venta ya está confirmada, incluso si falla el cálculo posterior.
+  try{
+    await recomputeMetrics(piezaId);
+    return { metricasActualizadas: true };
+  }catch{
+    return { metricasActualizadas: false };
+  }
 }
       
       
@@ -9620,34 +9635,45 @@ try{
                 payload.precioUnit = calcPrice;
             }
 
-          await DB.applyMovement(payload);
+          const salida = await DB.applyMovement(payload);
 
-parts = await DB.listParts();
-await reloadMovesByPeriod();
-allLots = await DB.listAllLots(50000);
+          let pantallaActualizada = false;
+          try{
+            moveForm.reset();
+            partIdInput.value = '';
+            partDisplay.value = '';
+            toggleMoveFields();
 
-buildAlmacenOptions();
-paintMoves();
+            parts = await DB.listParts();
+            const historialActualizado = await reloadMovesByPeriod();
+            allLots = await DB.listAllLots(50000);
+            buildAlmacenOptions();
+            if(historialActualizado) paintMoves();
+            pantallaActualizada = historialActualizado;
+          }catch{
+            pantallaActualizada = false;
+          }
 
-alert('Movimiento registrado');
-          
-          // Reset
-          moveForm.reset(); 
-          // Limpa inputs manuais da peça
-          partIdInput.value = '';
-          partDisplay.value = '';
-          
-          toggleMoveFields();
-        }catch(err){ 
-  alert(err.message || 'Error al aplicar movimiento'); 
-}finally{
-  moveSubmitting = false;
-
-  if(moveApplyBtn.isConnected){
-    moveApplyBtn.disabled = false;
-    moveApplyBtn.textContent = textoOriginalAplicar;
-  }
-}
+          if(!salida.metricasActualizadas || !pantallaActualizada){
+            const detalles = [];
+            if(!salida.metricasActualizadas) detalles.push('las métricas de consumo');
+            if(!pantallaActualizada) detalles.push('la pantalla');
+            alert(
+              'La venta ya fue registrada. No vuelva a registrar la salida.\n\n' +
+              'No fue posible actualizar ' + detalles.join(' ni ') + '. Actualice la página y revise Movimientos.'
+            );
+          }else{
+            alert('Salida registrada correctamente.');
+          }
+        }catch(err){
+          alert(err.message || 'Revise Movimientos antes de volver a registrar la salida.');
+        }finally{
+          moveSubmitting = false;
+          if(moveApplyBtn.isConnected){
+            moveApplyBtn.disabled = false;
+            moveApplyBtn.textContent = textoOriginalAplicar;
+          }
+        }
       });
 
             tbody.addEventListener('click', async (e)=>{
