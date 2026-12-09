@@ -7238,6 +7238,7 @@ function partHasAlmacen(p, almacen){
 
   const passQ = !q ||
     tokens.some(text => text.includes(q)) ||
+(codeQuery !== '' && compactCode(p.codigo).includes(codeQuery)) ||
     (codeQuery !== '' &&
       String(p.codigosAlternativos || '')
         .split(';')
