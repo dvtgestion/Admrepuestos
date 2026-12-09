@@ -1045,6 +1045,21 @@
     Opcional. Separe los nombres con punto y coma (;).
   </span>
 </label>
+
+<label class="field">
+  <span>Códigos alternativos / OEM</span>
+  <input
+    type="text"
+    name="codigos_alternativos"
+    placeholder="Ej.: 13568-09041; CT1025; 0012345"
+    autocomplete="off"
+    spellcheck="false"
+  />
+  <span class="xs muted">
+    Opcional. Separe los códigos con punto y coma (;).
+  </span>
+</label>
+
           <label class="field"><span>Motor/Detalles</span><input name="categoria" placeholder="Escriba el motor o detalles…" /></label>
           <label class="field"><span>Ubicación</span><input name="ubicacion" placeholder="Estante A3" /></label>
 
@@ -2152,13 +2167,14 @@ return { get, set, myOrgs, ensureCurrent, isAdmin };
         const { data, error } = await sb
           .from('parts')
           // CORREÇÃO: 'descripcion' adicionada na leitura
-          .select('id, org_id, codigo, nombre, nombres_alternativos, descripcion, categoria, ubicacion, almacen, proveedor, lead_time_dias, consumo_diario, stock, stock_min, costo, precio, image_url, image_path')
+          .select('id, org_id, codigo, nombre, nombres_alternativos, codigos_alternativos, descripcion, categoria, ubicacion, almacen, proveedor, lead_time_dias, consumo_diario, stock, stock_min, costo, precio, image_url, image_path')
           .eq('org_id', orgId())
           .order('nombre',{ascending:true});
         if(error) throw error;
         return (data||[]).map(r => ({
           id:r.id, codigo:r.codigo, nombre:r.nombre,
-nombresAlternativos: r.nombres_alternativos || '', 
+nombresAlternativos: r.nombres_alternativos || '',
+codigosAlternativos: r.codigos_alternativos || '', 
           descripcion: r.descripcion || '', // CORREÇÃO: Mapeando
           categoria:r.categoria||'',
           ubicacion:r.ubicacion||'', almacen:r.almacen||'', proveedor:r.proveedor||'',
@@ -2471,13 +2487,14 @@ async function deleteEquivalenceGroup(groupId, editVersion){
         if(!id) return null;
         const { data, error } = await sb.from('parts')
           // CORREÇÃO: 'descripcion' adicionada na leitura individual
-          .select('id, org_id, codigo, nombre, nombres_alternativos, descripcion, categoria, ubicacion, almacen, proveedor, lead_time_dias, consumo_diario, stock, stock_min, costo, precio, image_url, image_path')
+          .select('id, org_id, codigo, nombre, nombres_alternativos, codigos_alternativos, descripcion, categoria, ubicacion, almacen, proveedor, lead_time_dias, consumo_diario, stock, stock_min, costo, precio, image_url, image_path')
           .eq('id', id).eq('org_id', orgId()).maybeSingle();
         if(error) throw error;
         if(!data) return null;
         return {
           id:data.id, codigo:data.codigo, nombre:data.nombre,
-nombresAlternativos: data.nombres_alternativos || '', 
+nombresAlternativos: data.nombres_alternativos || '',
+codigosAlternativos: data.codigos_alternativos || '', 
           descripcion: data.descripcion || '', // CORREÇÃO: Mapeando
           categoria:data.categoria||'',
           ubicacion:data.ubicacion||'', almacen:data.almacen||'', proveedor:data.proveedor||'',
@@ -2794,6 +2811,7 @@ async function editLotWithAudit({
           org_id: orgId(),
           codigo: part.codigo, nombre: part.nombre,
 nombres_alternativos: String(part.nombresAlternativos || '').trim() || null,
+codigos_alternativos: String(part.codigosAlternativos || '').trim() || null,
           // AQUI ESTÁ A CORREÇÃO PARA SALVAR:
           descripcion: part.descripcion || null, 
           
@@ -7213,7 +7231,17 @@ function partHasAlmacen(p, almacen){
     p.almacen
   ].map(normalizeText);
 
-  const passQ = !q || tokens.some(text => text.includes(q));
+  const compactCode = value =>
+    normalizeText(value).replace(/[\s\u2010-\u2015-]+/g, '');
+
+  const codeQuery = compactCode(q);
+
+  const passQ = !q ||
+    tokens.some(text => text.includes(q)) ||
+    (codeQuery !== '' &&
+      String(p.codigosAlternativos || '')
+        .split(';')
+        .some(code => compactCode(code).includes(codeQuery)));
   const passA = partHasAlmacen(p, alm);
   return passQ && passA;
 }
@@ -7814,6 +7842,7 @@ overlay.addEventListener('click', (e)=>{
   codigo: String(fd.get('codigo')).trim(),
   nombre: String(fd.get('nombre')).trim(),
   nombresAlternativos: String(fd.get('nombres_alternativos') || '').trim(),
+codigosAlternativos: String(fd.get('codigos_alternativos') || '').trim(),
           // NOVA LINHA AQUI: Captura a descrição do formulário
           descripcion: String(fd.get('descripcion')||'').trim(), 
           categoria: String(fd.get('categoria')||'').trim(),
@@ -7917,6 +7946,9 @@ equivalences.setEditingPart(p.id);
 
 form.querySelector('input[name="nombres_alternativos"]').value =
   p.nombresAlternativos || '';
+
+form.querySelector('input[name="codigos_alternativos"]').value =
+  p.codigosAlternativos || '';
           
           // --- LINHA NOVA DO PASSO B ---
           form.querySelector('textarea[name="descripcion"]').value = p.descripcion || ''; 
